@@ -46,7 +46,6 @@ struct NowPlayingView: View {
     @EnvironmentObject private var artworkStore: NowPlayingArtworkStore
     #endif
     #if os(iOS)
-    @Environment(\.nowPlayingBackgroundIsExternal) private var backgroundIsExternal
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
     @Environment(\.dismissNowPlayingThenAction) private var dismissNowPlayingThenAction
     #endif
@@ -89,11 +88,7 @@ struct NowPlayingView: View {
                 NowPlayingTouchShield()
                     .ignoresSafeArea()
                 #endif
-                #if os(iOS)
-                if !backgroundIsExternal { backdrop }
-                #else
                 backdrop
-                #endif
 
                 #if os(iOS)
                 if usesPortraitLayout(size: geo.size) {

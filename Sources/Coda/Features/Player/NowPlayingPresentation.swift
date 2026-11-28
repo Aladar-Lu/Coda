@@ -49,10 +49,6 @@ enum NowPlayingPresentationMetrics {
     }
 }
 
-private struct NowPlayingExternalBackgroundKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
 private struct DismissNowPlayingActionKey: EnvironmentKey {
     static let defaultValue: (() -> Void)? = nil
 }
@@ -66,11 +62,6 @@ private struct NowPlayingDismissThenActionKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    var nowPlayingBackgroundIsExternal: Bool {
-        get { self[NowPlayingExternalBackgroundKey.self] }
-        set { self[NowPlayingExternalBackgroundKey.self] = newValue }
-    }
-
     var dismissNowPlayingAction: (() -> Void)? {
         get { self[DismissNowPlayingActionKey.self] }
         set { self[DismissNowPlayingActionKey.self] = newValue }
@@ -90,7 +81,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     var deferDismissCompletion: (@escaping () -> Void) -> Void
     @ViewBuilder var content: () -> Content
     @State private var isDismissing = false
-    @Environment(\.nowPlayingBackgroundIsExternal) private var backgroundIsExternal
 
     var body: some View {
         GeometryReader { proxy in
@@ -125,7 +115,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     /// The zoom presentation (iOS 18+) closes by its own drag; before it the
     /// cover has no system gesture, so a tap on the handle closes it too.
     private var handleTapDismisses: Bool {
-        if #available(iOS 18.0, *) { return backgroundIsExternal }
+        if #available(iOS 18.0, *) { return false }
         return true
     }
 
