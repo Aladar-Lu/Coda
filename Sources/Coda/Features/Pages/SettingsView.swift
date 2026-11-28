@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var automaticCacheLimitMB: Int?
     @State private var showsDisclaimer = false
     @StateObject private var customSourcesPresentation = CustomSourcesPresentation()
+    @StateObject private var fileImporter = FilePicker()
     #if os(iOS)
     /// Edit mode for the whole Form; only the custom-source section turns it on, to reorder.
     @State private var editMode: EditMode = .inactive
@@ -93,6 +94,7 @@ struct SettingsView: View {
         // Host presentations on the Form, never on a Section: iOS dismisses them when the List re-renders.
         .modifier(MusicAccountsPresenter(presentation: accountsPresentation))
         .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
+        .filePickerHost(fileImporter)
         #if os(iOS)
         // Only while reordering custom sources: native grips, as in the play queue.
         .environment(\.editMode, $editMode)

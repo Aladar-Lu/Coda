@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 struct SyncSettingsSection: View {
     @ObservedObject private var sync = SyncService.shared
-    @State private var showDirectoryPicker = false
+    @EnvironmentObject private var fileImporter: FilePicker
     @State private var connectionError: String?
 
     private var errorMessage: String? { connectionError ?? sync.errorMessage }
@@ -17,7 +17,7 @@ struct SyncSettingsSection: View {
                         Task {
                             connectionError = nil
                             if enabled {
-                                do { showDirectoryPicker = try await !sync.enable() }
+                                do { if try await !sync.enable() { pickDirectory() } }
                                 catch is CancellationError { return }
                                 catch { connectionError = error.localizedDescription }
                             } else { await sync.disable() }
@@ -30,7 +30,7 @@ struct SyncSettingsSection: View {
             }
             if !sync.connected, sync.enabled || errorMessage != nil {
                 Button("重新连接") {
-                    showDirectoryPicker = true
+                    pickDirectory()
                 }
                 #if os(macOS)
                 .controlSize(.small)
@@ -40,9 +40,13 @@ struct SyncSettingsSection: View {
                 Text(error).font(Theme.Typography.caption).foregroundStyle(.red)
             }
         }
-        .fileImporter(isPresented: $showDirectoryPicker, allowedContentTypes: [.folder]) { result in
+    }
+
+    private func pickDirectory() {
+        fileImporter.present([.folder]) { result in
             switch result {
-            case .success(let directory):
+            case .success(let directories):
+                guard let directory = directories.first else { return }
                 connectionError = nil
                 Task { await sync.connect(to: directory) }
             case .failure(let error):

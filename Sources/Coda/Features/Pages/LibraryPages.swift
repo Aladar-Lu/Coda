@@ -124,7 +124,7 @@ struct CloudView: View {
         let total = String(format: "%.0f", Double(max) / 1_073_741_824)
         return String(localized: "已使用 \(used) GB / \(total) GB")
     }
-    @State private var showsFileImporter = false
+    @StateObject private var filePicker = FilePicker()
     @State private var isUploading = false
     @State private var pendingDeletion: Track?
     @State private var showsDeleteConfirmation = false
@@ -145,7 +145,7 @@ struct CloudView: View {
                 } else if trackLayout.usesPanel {
                     MusicLibraryHeader(title: String(localized: "音乐云盘"), icon: "icloud.fill",
                                        tracks: tracks, subtitle: sizeInfo, filter: $filter, sort: $sort,
-                                       upload: canChangeCloud ? { showsFileImporter = true } : nil, isUploading: isUploading) {
+                                       upload: canChangeCloud ? { pickUploads() } : nil, isUploading: isUploading) {
                         player.play(tracks: displayed, source: .cloud, context: .cloud)
                     }
                 } else {
@@ -157,7 +157,7 @@ struct CloudView: View {
                     }
                     Spacer()
                     if canChangeCloud {
-                    Button { showsFileImporter = true } label: {
+                    Button { pickUploads() } label: {
                         Label(isUploading ? "正在上传…" : "上传", systemImage: "square.and.arrow.up")
                             .font(Theme.Typography.body.weight(.semibold))
                             .padding(.horizontal, Theme.Spacing.component)
@@ -225,16 +225,7 @@ struct CloudView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let urls):
-                guard !urls.isEmpty, !isUploading else { return }
-                isUploading = true
-                Task { await upload(urls) }
-            case .failure(let error):
-                if (error as NSError).code != NSUserCancelledError { operationError = error.localizedDescription }
-            }
-        }
+        .filePickerHost(filePicker)
         .alert("从云盘中删除？", isPresented: $showsDeleteConfirmation, presenting: pendingDeletion) { track in
             Button("删除", role: .destructive) { Task { await delete(track) } }
             Button("取消", role: .cancel) { pendingDeletion = nil }
@@ -257,6 +248,21 @@ struct CloudView: View {
         .panelRefresh(key: "cloud") { await load(force: $0) }
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: items.isEmpty ? nil : resource.error) { Task { await load() } }
+        }
+    }
+
+    /// Audio stays security-scoped (not copied): uploads can be large and are
+    /// read while the upload runs.
+    private func pickUploads() {
+        filePicker.present([.audio], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty, !isUploading else { return }
+                isUploading = true
+                Task { await upload(urls) }
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError { operationError = error.localizedDescription }
+            }
         }
     }
 
