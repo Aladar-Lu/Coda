@@ -22,7 +22,8 @@
 ## 修改后的真机部署
 
 - 完成影响 iOS 界面的代码修改后，默认构建并覆盖安装到用户已连接的实际 iPhone 和 iPad，不启动应用，无需再次询问是否安装。用户当次另有要求时，以用户要求为准。
-- 优先更新设备上已有的开发版 `wow.caicai.coda.dev`，保留应用数据，不卸载应用。
+- 真机开发版应用标识为 `wow.caicai.coda.dev2`（免费团队已无法再注册 `wow.caicai.coda.dev`，2026-11-28 起改用 `.dev2`）；优先更新设备上已有的 `.dev2` 开发版，保留应用数据，不卸载应用。模拟器与 Mac 开发版仍使用 `wow.caicai.coda.dev`。
+- 免费开发者描述文件每台设备最多同时安装 3 个侧载应用，且约 7 天过期；安装因数量上限失败时说明原因，经用户同意后才卸载其他应用。
 - iPad（`$CODA_IPAD_UDID`）后续开发版更新使用 Wi-Fi 无线部署；USB 用于首次配对或连接排查。安装时显式选择 Network 连接，并确认无线安装结果，不把插线时的 USB 安装成功当作 Wi-Fi 验证。无线不可用时先排查并报告，不静默改用 USB。
 - 设备 UDID 与开发签名团队保存在本地未提交的 `.env.local`（格式见 `.env.example`）：iPad 为 `CODA_IPAD_UDID`，iPhone 为 `CODA_IPHONE_UDID`，团队为 `CODA_DEVELOPMENT_TEAM`。执行前读取该文件，并检查设备连接及签名是否仍有效；不得把这些值写回已提交的文件。
 - iPhone（`$CODA_IPHONE_UDID`）使用同一开发签名团队。执行前重新确认设备连接、解锁及签名状态；可用 `xcrun devicectl` 安装。
@@ -34,7 +35,7 @@
 参考命令（在项目根目录执行，先 `set -a; source .env.local; set +a`）：
 
 ```sh
-xcodebuild -project ios/CodaIOS.xcodeproj -scheme CodaIOS -configuration Debug -destination "id=$CODA_IPAD_UDID" -derivedDataPath /tmp/coda-device-build -allowProvisioningUpdates DEVELOPMENT_TEAM=$CODA_DEVELOPMENT_TEAM PRODUCT_BUNDLE_IDENTIFIER=wow.caicai.coda.dev 'INFOPLIST_KEY_CFBundleDisplayName=Coda Dev' build
+xcodebuild -project ios/CodaIOS.xcodeproj -scheme CodaIOS -configuration Debug -destination "generic/platform=iOS" -derivedDataPath /tmp/coda-device-build -allowProvisioningUpdates DEVELOPMENT_TEAM=$CODA_DEVELOPMENT_TEAM PRODUCT_BUNDLE_IDENTIFIER=wow.caicai.coda.dev2 'INFOPLIST_KEY_CFBundleDisplayName=Coda Dev' build
 python3 Scripts/deploy-ipad-network.py /tmp/coda-device-build/Build/Products/Debug-iphoneos/CodaIOS.app
 ```
 
