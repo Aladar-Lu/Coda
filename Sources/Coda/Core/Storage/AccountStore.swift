@@ -80,6 +80,45 @@ final class AccountStore: ObservableObject {
         return userPlaylists.filter { $0.creator?.userId != uid }
     }
 
+    // MARK: - Created-playlist grid order
+
+    /// The user's manual order for the created-playlists grid, as playlist IDs.
+    /// Persisted per account in UserDefaults. Playlists absent from the list
+    /// keep their server order after the listed ones.
+    @Published private(set) var createdPlaylistOrder: [Int] = []
+
+    private var createdPlaylistOrderKey: String {
+        "library.createdPlaylistOrder.\(provider.rawValue).\(profile?.userId ?? 0)"
+    }
+
+    private func loadCreatedPlaylistOrder() {
+        createdPlaylistOrder = UserDefaults.standard.array(forKey: createdPlaylistOrderKey)?.compactMap { $0 as? Int } ?? []
+    }
+
+    private func saveCreatedPlaylistOrder() {
+        UserDefaults.standard.set(createdPlaylistOrder, forKey: createdPlaylistOrderKey)
+    }
+
+    /// Applies the stored manual order to a created-playlists list. Stable:
+    /// unlisted playlists keep their relative server order at the end.
+    func orderedCreatedPlaylists(_ base: [PlaylistSummary]) -> [PlaylistSummary] {
+        guard !createdPlaylistOrder.isEmpty else { return base }
+        var indexByID: [Int: Int] = [:]
+        for (index, id) in createdPlaylistOrder.enumerated() { indexByID[id] = index }
+        return base.enumerated().sorted { lhs, rhs in
+            let a = indexByID[lhs.element.id] ?? Int.max
+            let b = indexByID[rhs.element.id] ?? Int.max
+            if a != b { return a < b }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    /// Replaces the stored order with the given displayed order (playlist IDs).
+    func setCreatedPlaylistOrder(_ order: [Int]) {
+        createdPlaylistOrder = order
+        saveCreatedPlaylistOrder()
+    }
+
     private init() {
         if provider == .netease, let snapshot = AccountSnapshotStorage.shared.load(fingerprint: NeteaseClient.shared.authenticationFingerprint) {
             profile = snapshot.profile
@@ -87,6 +126,7 @@ final class AccountStore: ObservableObject {
             userPlaylists = snapshot.playlists
             profileBinding = snapshot.authenticationFingerprint
         }
+        loadCreatedPlaylistOrder()
     }
 
     func changeProvider(_ value: MusicProvider) async {
@@ -225,6 +265,13 @@ final class AccountStore: ObservableObject {
         // A library fetch started before creation must not overwrite this result.
         libraryRefresh.invalidate()
         userPlaylists = [playlist] + userPlaylists.filter { $0.id != playlist.id }
+        // A new playlist joins the top of a user-arranged grid, as it does in
+        // server order; otherwise it would land at the end, after every
+        // playlist the user has already placed.
+        if !createdPlaylistOrder.isEmpty, !createdPlaylistOrder.contains(playlist.id) {
+            createdPlaylistOrder.insert(playlist.id, at: 0)
+            saveCreatedPlaylistOrder()
+        }
     }
 
     func renameCreatedPlaylist(id: Int, name: String) {
@@ -235,6 +282,10 @@ final class AccountStore: ObservableObject {
     func removeCreatedPlaylist(id: Int) {
         invalidateLibrary()
         userPlaylists.removeAll { $0.id == id }
+        if createdPlaylistOrder.contains(id) {
+            createdPlaylistOrder.removeAll { $0 == id }
+            saveCreatedPlaylistOrder()
+        }
     }
 
     func isLiked(_ trackID: Int) -> Bool {
@@ -433,6 +484,7 @@ final class AccountStore: ObservableObject {
             PlayerService.shared.activateAccount(scope: offlineScope)
         }
         DownloadManager.shared.activate(accountScope: offlineScope)
+        loadCreatedPlaylistOrder()
     }
 
     private func saveSnapshot() {
