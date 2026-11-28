@@ -165,6 +165,21 @@ struct AppleMusicLyricsColumn: View {
                 .mask {
                     lyricsViewportMask(height: viewport.size.height)
                 }
+                #if os(iOS)
+                .overlay(alignment: .leading) {
+                    // Like Apple Music, a tap on the left edge of the lyrics
+                    // toggles the playback controls. The strip sits above the
+                    // lyric rows so it wins over tap-to-seek there; the rest
+                    // of a line still seeks, and dragging still scrolls.
+                    if let lyricsInterface {
+                        Color.clear
+                            .frame(width: 32, height: viewport.size.height)
+                            .contentShape(Rectangle())
+                            .onTapGesture { lyricsInterface.onInteraction() }
+                            .accessibilityHidden(true)
+                    }
+                }
+                #endif
                 #if os(macOS)
                 .task(id: movement?.id) {
                     await runDesktopMovement(proxy: proxy, height: viewport.size.height)
