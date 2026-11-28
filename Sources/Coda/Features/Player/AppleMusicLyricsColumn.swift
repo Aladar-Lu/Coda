@@ -167,13 +167,15 @@ struct AppleMusicLyricsColumn: View {
                 }
                 #if os(iOS)
                 .overlay(alignment: .leading) {
-                    // Like Apple Music, a tap on the left edge of the lyrics
-                    // toggles the playback controls. The strip sits above the
-                    // lyric rows so it wins over tap-to-seek there; the rest
-                    // of a line still seeks, and dragging still scrolls.
-                    if let lyricsInterface {
+                    // The controls auto-hide after 3s of inactivity. While
+                    // they are hidden, a generous left strip brings them back
+                    // with one tap anywhere along it; the strip is absent
+                    // while they are shown, so lyric taps still seek, and
+                    // dragging still scrolls. No tap-to-hide: they hide
+                    // themselves again after 3s.
+                    if let lyricsInterface, !lyricsInterface.isVisible {
                         Color.clear
-                            .frame(width: 32, height: viewport.size.height)
+                            .frame(width: max(96, viewport.size.width * 0.32), height: viewport.size.height)
                             .contentShape(Rectangle())
                             .onTapGesture { lyricsInterface.onInteraction() }
                             .accessibilityHidden(true)
