@@ -247,7 +247,6 @@
 /* Errors & toasts */
 "加载失败" = "Failed to Load";
 "重试" = "Retry";
-"播放失败，已跳过" = "Playback failed — skipped";
 "网络错误 (%lld)" = "Network error (%lld)";
 "接口错误 (%lld)" = "API error (%lld)";
 "需要登录" = "Sign-in required";
@@ -257,7 +256,6 @@
 "已添加到下一首播放" = "Added to play next";
 "获取私人漫游数据失败" = "Failed to load Personal FM";
 "已经是最后一首了" = "Already the last song";
-"《%@》无法播放%@" = "“%@” can’t be played%@";
 "VIP 歌曲，当前为试听片段" = "VIP song — playing a trial clip";
 "酷狗音乐" = "Kugou Music";
 
@@ -480,6 +478,12 @@
 
 /* Cross-device sync */
 "同步" = "Sync";
+"杂项" = "Miscellaneous";
+"播放页常亮" = "Keep Screen On in Player";
+"停留在播放页时屏幕不会自动锁定" = "The screen won't auto-lock while the player is open";
+"允许与其他应用同时播放" = "Play Alongside Other Apps";
+"锁屏、控制中心与车载将不显示播放的歌曲" = "The lock screen, Control Center and CarPlay won't show the current song";
+"无法切换播放方式，请稍后重试" = "Couldn't change the playback mode. Try again later.";
 "在设备间接续播放，同步设置。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个" = "Continue playback and sync settings across devices. After turning this on, choose a folder in iCloud Drive — the same one on every device.";
 "登录同步" = "Sync Sign-in";
 "重新连接" = "Reconnect";
@@ -545,6 +549,7 @@
 "链接" = "Links";
 "官网" = "Website";
 "GitHub 仓库" = "GitHub Repository";
+"交流群" = "Community Group";
 "问题反馈" = "Report an Issue";
 "版本发布" = "Releases";
 "开源" = "Open Source";
@@ -598,3 +603,59 @@
 "暂存最近播放的歌曲，包括汽水音乐解密后的音频，不含已下载音乐。" = "Recently played songs, including decrypted Qishui audio. Downloads are not included.";
 "偏好设置、播放队列与系统生成的启动快照。" = "Preferences, playback queue, and system launch snapshots.";
 "可删除的项目会在需要时重新获取或生成；最近 10 分钟内写入的歌曲与临时文件会暂时保留。账号资料在退出登录后删除，下载索引随已下载歌曲一同删除。" = "Deletable items are fetched or rebuilt when needed. Songs and temporary files written in the last 10 minutes are kept for now. Account details are removed when you sign out, and the download index is removed with downloaded songs.";
+
+/* Playback failure reasons */
+"仅提供试听片段" = "Only a preview is available";
+"播放器内部错误" = "Internal player error";
+"播放地址已失效（HTTP %lld）" = "The stream address has expired (HTTP %lld)";
+"播放失败：%@" = "Playback failed: %@";
+"查找超时" = "The lookup timed out";
+"没有找到同一首歌" = "The same song was not found";
+"没有返回播放地址" = "No stream address was returned";
+"脚本不支持可匹配的平台" = "The script supports no platform this song can be matched on";
+"返回的不是音频文件" = "The address is not an audio file";
+"返回的播放地址无效" = "The stream address is invalid";
+"酷我音乐" = "Kuwo Music";
+"音频引擎无法启动" = "The audio engine could not start";
+"音频数据无法解析（%@）" = "The audio data could not be parsed (%@)";
+"音频无法播放" = "The audio could not be played";
+"音频服务器拒绝了请求" = "The audio server refused the request";
+"音频服务器拒绝了请求（HTTP %lld）" = "The audio server refused the request (HTTP %lld)";
+"音频服务器没有返回数据" = "The audio server returned no data";
+"音频格式无法识别（%@）" = "Unrecognized audio format (%@)";
+"音频解码失败" = "Audio decoding failed";
+"音频转换失败（%@）" = "Audio conversion failed (%@)";
+"音频输出不可用" = "Audio output is unavailable";
+"音频输出无法启动" = "Audio output could not start";
+"VIP 专属，当前账号没有播放权限" = "VIP only; this account cannot play it";
+"《%@》无法播放" = "“%@” can’t be played";
+"付费专辑，需要购买" = "Paid album; purchase required";
+"当前账号没有播放权限（需会员、购买专辑或无版权）" = "This account cannot play it (membership, purchase or rights required)";
+"当前账号没有播放权限，需要会员" = "This account cannot play it; membership required";
+"找不到服务器（域名解析失败）" = "Server not found (DNS lookup failed)";
+"播放接口响应异常（HTTP %lld）" = "Unexpected response from the playback service (HTTP %lld)";
+"播放接口返回了无法识别的数据" = "The playback service returned unrecognized data";
+"播放请求被拒绝（%lld）" = "The playback request was refused (%lld)";
+"无法连接服务器" = "Could not connect to the server";
+"无版权或已下架" = "No rights, or removed";
+"暂无版权" = "No rights available";
+"服务器响应异常" = "Unexpected server response";
+"服务器证书无效" = "The server certificate is invalid";
+"歌曲缺少文件标识，请重新搜索后播放" = "The song has no file ID; search for it again";
+"没有网络连接" = "No network connection";
+"登录已失效，请重新登录" = "Sign-in has expired; sign in again";
+"登录未被识别，请重新登录后再试" = "Sign-in was not recognized; sign in again";
+"网络连接中断" = "The network connection was lost";
+"请求被取消" = "The request was cancelled";
+"账号触发了平台安全验证，请稍后再试" = "The platform asked for verification; try again later";
+"连接超时" = "The connection timed out";
+"需要登录会员账号" = "Sign in with a member account";
+"需要购买单曲或专辑" = "Purchase of the song or album required";
+"音频节点上没有这首歌的文件" = "The audio servers do not have this song’s file";
+
+/* Custom source latency */
+"检测延迟" = "Check Latency";
+"正在检测延迟…" = "Checking latency…";
+"检测失败" = "Check failed";
+"延迟 %lld 毫秒" = "Latency %lld milliseconds";
+"从请求播放地址到收到音频数据的时间" = "Time from requesting the stream address to receiving audio data";

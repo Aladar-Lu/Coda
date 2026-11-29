@@ -8,7 +8,7 @@ struct OnboardingView: View {
     var steps: [Step] = [.disclaimer, .signIn]
     /// Called when the disclaimer is accepted, before moving on.
     var onAcceptDisclaimer: () -> Void = {}
-    /// Quits the app on first launch; the preview only closes.
+    /// Quits the app on first launch.
     var onDeclineDisclaimer: (() -> Void)? = nil
     var onFinish: () -> Void
 

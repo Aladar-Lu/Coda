@@ -840,6 +840,7 @@ public struct IOSMainWindow: View {
             .environment(\.openLogin, { showLogin = true })
             .environment(\.openDestination, openDestination)
             .modifier(PlaybackLifecycle())
+            .modifier(ScreenAwake(enabled: settings.keepNowPlayingAwake && player.showNowPlaying))
             .task {
                 // Prepare independently of authentication/download setup and page transitions.
                 _ = await ArtworkFlowRenderer.prepared()
@@ -867,6 +868,8 @@ public struct IOSMainWindow: View {
                 VStack(spacing: 8) {
                     if !player.showNowPlaying, let toast = toasts.current {
                         ToastView(toast: toast)
+                            .frame(maxWidth: 460)
+                            .padding(.horizontal, 16)
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
                     if !player.hasCurrentTrack {
@@ -1121,6 +1124,27 @@ public struct IOSMainWindow: View {
         case .search: return $searchPath
         case .library: return $libraryPath
         }
+    }
+}
+
+/// Holds off auto-lock while `enabled`. Reapplied on activation so nothing
+/// that touched the app-wide flag in between can leave it out of step.
+private struct ScreenAwake: ViewModifier {
+    let enabled: Bool
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { apply(enabled) }
+            .onDisappear { apply(false) }
+            .onChange(of: enabled) { apply($0) }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { apply(enabled) }
+            }
+    }
+
+    private func apply(_ awake: Bool) {
+        UIApplication.shared.isIdleTimerDisabled = awake
     }
 }
 

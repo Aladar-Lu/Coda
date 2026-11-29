@@ -13,6 +13,10 @@
 </p>
 
 <p align="center">
+  <a href="https://t.me/+pn4N_e-CBCZiMTc9">加入 Telegram 交流群</a>
+</p>
+
+<p align="center">
   <img src="docs/assets/screenshots/mac/player.png" width="88%" alt="Mac 正在播放：同步歌词与流动背景">
 </p>
 
@@ -167,6 +171,10 @@
 
 - **Mac**：使用 ad-hoc 签名，未经公证，首次打开需在「系统设置 › 隐私与安全性」中允许。应用内置自动更新。
 - **iPhone / iPad**：提供未签名 IPA，可通过 AltStore 或 SideStore 安装，并添加源以接收更新。
+
+## 交流
+
+欢迎加入 [Coda Telegram 交流群](https://t.me/+pn4N_e-CBCZiMTc9)，交流使用心得、反馈问题与建议。
 
 ## 站在开源的肩膀上
 

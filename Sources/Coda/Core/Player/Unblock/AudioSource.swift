@@ -61,6 +61,14 @@ struct ResolvedAudioSource: Sendable {
     let title: String?
 
     var displayName: String { id.displayName }
+
+    init(id: AudioSourceID, stream: UnblockStream) {
+        self.id = id
+        url = stream.url
+        quality = stream.quality
+        bitrate = stream.bitrate
+        title = stream.title
+    }
 }
 
 /// The platform-neutral description of the song being looked for.
@@ -78,6 +86,8 @@ struct UnblockQuery: Sendable, Hashable {
     var qqMediaMid: String? = nil
     var kugouHash: String? = nil
     var kugouAlbumAudioID: String? = nil
+    /// Bodian serves Kuwo's catalog under the same music IDs.
+    var kuwoID: String? = nil
 
     init(track: Track) {
         let platform = track.platformSong.map { MusicProvider(rawValue: $0.source.rawValue) ?? .netease } ?? .netease
@@ -93,6 +103,7 @@ struct UnblockQuery: Sendable, Hashable {
             qqMediaMid = song.qqMediaMid
             kugouHash = song.kugouHash
             kugouAlbumAudioID = song.kugouAlbumAudioId
+            kuwoID = song.bodian?.musicID
         }
     }
 

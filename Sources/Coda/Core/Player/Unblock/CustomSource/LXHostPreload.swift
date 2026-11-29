@@ -145,6 +145,8 @@ globalThis.__coda_setup__ = (key, scriptInfo) => {
     if (response.bodyBase64 != null) {
       response.body = b64Decode(response.bodyBase64)
       delete response.bodyBase64
+    } else if (typeof response.body === 'string') {
+      try { response.body = JSON.parse(response.body) } catch (_) {}
     }
     callback(null, response, response.body)
   }

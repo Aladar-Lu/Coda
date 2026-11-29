@@ -40,7 +40,7 @@ final class LXScriptRuntime: @unchecked Sendable {
     }
 
     static let initTimeout: TimeInterval = 12
-    static let callTimeout: TimeInterval = 15
+    static let callTimeout: TimeInterval = 12
     private static let log = Logger(subsystem: "wow.caicai.coda", category: "custom-source")
     private static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
@@ -81,7 +81,7 @@ final class LXScriptRuntime: @unchecked Sendable {
                     return
                 }
                 context.name = "Coda custom source: \(name)"
-                context.exceptionHandler = { [name] context, exception in
+                context.exceptionHandler = { [name, weak context] _, exception in
                     // Keep it readable through `context.exception`, like the default handler.
                     context?.exception = exception
                     Self.log.error("script=\(name, privacy: .public) exception=\(exception?.toString() ?? "", privacy: .public)")
@@ -255,7 +255,7 @@ final class LXScriptRuntime: @unchecked Sendable {
 
     private func perform(_ data: [String: Any]) {
         guard let id = data["id"] as? String else { return }
-        guard let address = data["url"] as? String, let url = URL(string: address),
+        guard let address = data["url"] as? String, let url = Self.url(address),
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             callJS("response", ["id": id, "error": "Invalid URL"])
             return
@@ -265,7 +265,7 @@ final class LXScriptRuntime: @unchecked Sendable {
         request.httpMethod = method
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         if let timeout = data["timeout"] as? Double, timeout > 0 { request.timeoutInterval = min(timeout / 1000, 60) }
-        for (field, value) in data["headers"] as? [String: Any] ?? [:] {
+        for (field, value) in data["headers"] as? [String: Any] ?? [:] where !(value is NSNull) {
             request.setValue(String(describing: value), forHTTPHeaderField: field)
         }
         if let body = data["body"], !(body is NSNull) {
@@ -307,10 +307,9 @@ final class LXScriptRuntime: @unchecked Sendable {
                 ]
                 if binary {
                     payload["bodyBase64"] = body.base64EncodedString()
-                } else if let json = try? JSONSerialization.jsonObject(with: body, options: [.fragmentsAllowed]),
-                          json is [String: Any] || json is [Any] {
-                    payload["body"] = json
                 } else {
+                    // Parsed by the script's own engine, like LX: numbers and key
+                    // order survive unchanged.
                     payload["body"] = String(data: body, encoding: .utf8) ?? String(decoding: body, as: UTF8.self)
                 }
                 self.callJS("response", ["id": id, "response": payload])
@@ -318,6 +317,15 @@ final class LXScriptRuntime: @unchecked Sendable {
         }
         tasks[id] = task
         task.resume()
+    }
+
+    /// Scripts build addresses with unescaped spaces or Chinese names; `URL(string:)`
+    /// rejects those before iOS 17.
+    static func url(_ address: String) -> URL? {
+        let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet(charactersIn: "%:/?#[]@!$&'()*+,;=-._~").union(.init(charactersIn: "A"..."Z"))
+            .union(.init(charactersIn: "a"..."z")).union(.init(charactersIn: "0"..."9"))
+        return text.addingPercentEncoding(withAllowedCharacters: allowed).flatMap(URL.init(string:))
     }
 
     private static func formEncoded(_ form: [String: Any]) -> String {

@@ -121,9 +121,12 @@ struct NeteaseUnblockSource: UnblockSource {
         let streams = try client.decoded(NeteaseAPI.SongURLResponse.self, from: data).data
         guard let stream = streams.first(where: { $0.id == songID }),
               stream.code == nil || stream.code == 200,
-              stream.freeTrialInfo == nil,
-              let address = stream.url
-        else { return nil }
+              let address = stream.url, !address.isEmpty
+        else {
+            let refused = streams.first { $0.id == songID }
+            throw UnblockMiss.noStream(NeteaseRefusal.describe(code: refused?.code, fee: refused?.fee ?? 0))
+        }
+        guard stream.freeTrialInfo == nil else { throw UnblockMiss.noStream(String(localized: "仅提供试听片段")) }
         let secureAddress = address.replacingOccurrences(of: "http://", with: "https://")
         guard let url = URL(string: secureAddress) else { return nil }
         var served = stream.resolvedAudioQuality
@@ -151,11 +154,15 @@ struct QQUnblockSource: UnblockSource {
     func resolve(_ query: UnblockQuery, quality: AudioQuality) async throws -> UnblockStream? {
         let api = await UnblockSessionPool.shared.qqAPI()
         guard let song = try await Self.match(query, api: api),
-              let mid = song.qqMid,
-              let result = try await api.songURLResult(songmid: mid, mediaMid: song.qqMediaMid,
-                                                       quality: providerQuality(quality))
+              let mid = song.qqMid
         else { return nil }
-        guard let url = URL(string: result.url.replacingOccurrences(of: "http://", with: "https://")) else { return nil }
+        let answer = try await api.playback(songmid: mid, mediaMid: song.qqMediaMid, quality: providerQuality(quality))
+        // The address was probed as it is; another scheme may not serve it.
+        guard let result = answer.result, let url = URL(string: result.url) else {
+            let refusal = answer.refusal ?? .invalidResponse
+            guard refusal.isDefinite else { throw refusal }
+            throw UnblockMiss.noStream(PlaybackFailure.describe(refusal))
+        }
         // QQ reports file sizes, not bitrates; estimate like its own quality menu.
         let rates = (try? await api.averageBitrates(songmid: mid)) ?? [:]
         let title = result.quality.map {
@@ -196,9 +203,12 @@ struct KugouUnblockSource: UnblockSource {
 
     func resolve(_ query: UnblockQuery, quality: AudioQuality) async throws -> UnblockStream? {
         let api = await UnblockSessionPool.shared.kugouAPI()
-        guard let song = try await Self.match(query, api: api),
-              let result = try await api.songURLResult(song: song, quality: providerQuality(quality))
-        else { return nil }
+        guard let song = try await Self.match(query, api: api) else { return nil }
+        let answer = try await api.playback(song: song, quality: providerQuality(quality))
+        guard let result = answer.result else {
+            if let refusal = answer.refusal, !(refusal is KugouPlaybackError) { throw refusal }
+            throw UnblockMiss.noStream(PlaybackFailure.describe(answer.refusal ?? KugouPlaybackError.refused(0)))
+        }
         // KuGou signs some CDN URLs over HTTP; keep the scheme it gave.
         guard let url = URL(string: result.url) else { return nil }
         let served = result.quality.flatMap { AudioQuality(rawValue: $0.rawValue) }
@@ -242,10 +252,8 @@ struct QishuiUnblockSource: UnblockSource {
         let resource: QishuiMusicAPI.PlaybackResource
         do {
             resource = try await api.playback(trackID: trackID, quality: basicQuality(quality))
-        } catch QishuiError.previewOnly {
-            return nil
-        } catch QishuiError.unavailable {
-            return nil
+        } catch let error as QishuiError where error.invitesUnblock {
+            throw UnblockMiss.noStream(PlaybackFailure.describe(error))
         }
         guard let url = URL(string: resource.url) else { return nil }
         let title = AudioQualityOption.unifiedTitle(

@@ -94,6 +94,8 @@ code {
 .nav-links { display: flex; gap: 24px; margin-right: auto; }
 .nav-links a { color: var(--muted); text-decoration: none; font-size: 15px; }
 .nav-links a:hover { color: var(--text); }
+.nav-actions { display: flex; gap: 10px; }
+.nav-actions .btn { white-space: nowrap; }
 
 /* 首屏 */
 .hero {
@@ -238,6 +240,21 @@ code {
 .install-card li + li { margin-top: 6px; }
 .install-card .btn { margin-top: auto; align-self: flex-start; }
 
+/* 交流群：二维码始终保持白底，深色模式下也能扫描 */
+.community-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 32px;
+  max-width: 340px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+}
+.community-card img { width: 240px; border-radius: 12px; background: #fff; }
+
 /* 页脚 */
 .footer { border-top: 1px solid var(--border); padding: 32px 0; font-size: 14px; color: var(--muted); }
 .footer-inner { display: flex; align-items: center; gap: 24px; flex-wrap: wrap; }
@@ -266,6 +283,8 @@ code {
   .nav-inner { gap: 16px; }
   .nav-links { display: none; }
   .brand { margin-right: auto; }
+  .nav-actions { gap: 8px; }
+  .nav-actions .btn { padding: 7px 12px; }
   .features, .install, .gallery-wide { grid-template-columns: 1fr; }
   .gallery .span-2 { grid-column: auto; }
   .services-inner { justify-content: center; gap: 12px; }
@@ -273,6 +292,11 @@ code {
   .services-label { width: 100%; text-align: center; }
   .feature, .install-card { padding: 24px; }
   .section-head { margin-bottom: 40px; }
+}
+
+/* 最窄的手机：顶栏只留图标，给两个按钮让位 */
+@media (max-width: 360px) {
+  .brand span { display: none; }
 }
 
 /* ===== 功能大板块 ===== */

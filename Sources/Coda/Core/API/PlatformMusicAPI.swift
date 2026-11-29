@@ -869,6 +869,7 @@ final class PlatformMusicAPI {
             let item = try song(id)
             let url: String?
             var actualLevel: String?
+            var refusal: Error?
             if provider == .qishui {
                 guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
                 let resource = try await QishuiMusicAPI.shared.playback(trackID: trackID, quality: AudioQuality(rawValue: level))
@@ -880,11 +881,14 @@ final class PlatformMusicAPI {
                 continue
             } else if provider == .bodian {
                 guard let reference = item.bodian else { throw MusicProviderError.missingTrack }
-                // A preview, a regional block or missing rights all leave the
-                // URL empty, which lets playback look for the song elsewhere.
                 let resource: BodianMusicAPI.PlaybackResource?
                 do { resource = try await BodianMusicAPI.shared.playback(reference, quality: AudioQuality(rawValue: level)) }
-                catch let error as BodianError where error != .authRequired { resource = nil }
+                catch let error as BodianError {
+                    // Playback looks elsewhere and tells the listener why; a
+                    // batch keeps the other songs.
+                    if ids.count == 1 || error == .authRequired { throw error }
+                    resource = nil
+                }
                 try MusicProviderContext.shared.check(ticket)
                 var object: [String: Any] = ["id": id, "time": resource?.durationMS ?? Int(item.duration * 1000),
                                              "code": resource == nil ? 404 : 200, "br": resource?.bitrate ?? 0]
@@ -895,19 +899,23 @@ final class PlatformMusicAPI {
                 continue
             } else if provider == .qq {
                 guard let mid = item.qqMid else { throw MusicProviderError.missingTrack }
-                let resolved = try await QQMusicAPI.shared.songURLResult(songmid: mid, mediaMid: item.qqMediaMid, quality: quality)
-                url = resolved?.url
-                actualLevel = resolved?.quality?.rawValue
+                let resolved = try await QQMusicAPI.shared.playback(songmid: mid, mediaMid: item.qqMediaMid, quality: quality)
+                url = resolved.result?.url
+                actualLevel = resolved.result?.quality?.rawValue
+                refusal = resolved.refusal
             } else {
                 if item.kugouCloud != nil {
                     url = try await KugouMusicAPI.shared.userCloudURL(song: item)
                 } else {
-                    let resolved = try await KugouMusicAPI.shared.songURLResult(song: item, quality: quality)
-                    url = resolved?.url
-                    actualLevel = resolved?.quality?.rawValue
+                    let resolved = try await KugouMusicAPI.shared.playback(song: item, quality: quality)
+                    url = resolved.result?.url
+                    actualLevel = resolved.result?.quality?.rawValue
+                    refusal = resolved.refusal
                 }
             }
             try MusicProviderContext.shared.check(ticket)
+            // A single song reports why it was refused; a batch keeps going.
+            if url == nil, ids.count == 1, let refusal { throw refusal }
             var object: [String: Any] = ["id": id, "time": Int(item.duration * 1000), "code": url == nil ? 404 : 200]
             object["url"] = url
             object["level"] = actualLevel

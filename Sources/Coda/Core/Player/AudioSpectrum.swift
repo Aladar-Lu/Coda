@@ -24,9 +24,13 @@ import os
 final class AudioSpectrum {
     static let shared = AudioSpectrum()
 
-    /// Number of frequency bands published to the UI. Read from the audio thread
-    /// too, so it stays outside the actor's isolation.
+    /// Number of frequency bands behind the track-list bars. Read from the audio
+    /// thread too, so it stays outside the actor's isolation.
     nonisolated static let bandCount = 4
+
+    /// Finer bands for the now-playing background: one per light spot, so the
+    /// kick, bass line, voice and cymbals each move their own element.
+    nonisolated static let backgroundBandCount = 6
 
     #if os(macOS)
     /// One store for the life of the process: the engine's tap is installed
@@ -76,7 +80,14 @@ final class AudioSpectrum {
     /// Latest level for one band, already smoothed and normalized to `0...1`.
     /// A single pointer read — cheap enough to call per bar, per frame.
     func level(at index: Int) -> Float {
-        store.level(at: index)
+        guard index >= 0, index < Self.bandCount else { return 0 }
+        return store.level(at: index)
+    }
+
+    /// Latest level for one background band, normalized like `level(at:)`.
+    func backgroundLevel(at index: Int) -> Float {
+        guard index >= 0, index < Self.backgroundBandCount else { return 0 }
+        return store.level(at: Self.bandCount + index)
     }
 
 
@@ -232,10 +243,13 @@ private final class SpectrumStore: @unchecked Sendable {
     private let windowHiDB: UnsafeMutablePointer<Float>
     private let windowLoDB: UnsafeMutablePointer<Float>
 
+    /// Bar bands first, then the background bands. Onsets come from the bar bands.
+    private static let totalBands = AudioSpectrum.bandCount + AudioSpectrum.backgroundBandCount
+
     init() {
         let n = Self.fftSize
-        levels = .allocate(capacity: AudioSpectrum.bandCount)
-        levels.initialize(repeating: 0, count: AudioSpectrum.bandCount)
+        levels = .allocate(capacity: Self.totalBands)
+        levels.initialize(repeating: 0, count: Self.totalBands)
         liveFlag = .allocate(capacity: 1)
         liveFlag.initialize(to: 0)
         window = .allocate(capacity: n)
@@ -249,15 +263,15 @@ private final class SpectrumStore: @unchecked Sendable {
         previousMagnitudes.initialize(repeating: 0, count: Self.binCount)
         detectors = .allocate(capacity: AudioSpectrum.bandCount)
         detectors.initialize(repeating: SpectrumOnsetDetector(), count: AudioSpectrum.bandCount)
-        binLo = .allocate(capacity: AudioSpectrum.bandCount)
-        binHi = .allocate(capacity: AudioSpectrum.bandCount)
-        windowHiDB = .allocate(capacity: AudioSpectrum.bandCount)
-        windowLoDB = .allocate(capacity: AudioSpectrum.bandCount)
+        binLo = .allocate(capacity: Self.totalBands)
+        binHi = .allocate(capacity: Self.totalBands)
+        windowHiDB = .allocate(capacity: Self.totalBands)
+        windowLoDB = .allocate(capacity: Self.totalBands)
         fftSetup = vDSP_create_fftsetup(Self.log2n, FFTRadix(kFFTRadix2))
         vDSP_hann_window(window, vDSP_Length(n), Int32(vDSP_HANN_NORM))
         // Seeded for the common rate; `adopt(format:)` corrects it if the source
         // turns out to be 48kHz or Hi-Res.
-        for i in 0..<AudioSpectrum.bandCount {
+        for i in 0..<Self.totalBands {
             let band = Self.bandEdges[i]
             let binWidth = Float(44_100) / Float(n)
             binLo[i] = Int32(max(1, Int(band.low / binWidth)))
@@ -289,12 +303,12 @@ private final class SpectrumStore: @unchecked Sendable {
     var isLive: Bool { liveFlag.pointee != 0 }
 
     func level(at index: Int) -> Float {
-        guard index >= 0, index < AudioSpectrum.bandCount else { return 0 }
+        guard index >= 0, index < Self.totalBands else { return 0 }
         return levels[index]
     }
 
     func reset() {
-        for i in 0..<AudioSpectrum.bandCount {
+        for i in 0..<Self.totalBands {
             levels[i] = 0
             // Start each track from the calibrated window rather than inheriting
             // the last one's loudness.
@@ -344,7 +358,7 @@ private final class SpectrumStore: @unchecked Sendable {
         // touches nothing but plain buffers — iterating a Swift array of tuples
         // on a real-time thread risks retain traffic and lazy-init locks.
         let binWidth = Float(sampleRate) / Float(Self.fftSize)
-        for i in 0..<AudioSpectrum.bandCount {
+        for i in 0..<Self.totalBands {
             let band = Self.bandEdges[i]
             binLo[i] = Int32(max(1, Int(band.low / binWidth)))
             binHi[i] = Int32(min(Self.binCount - 1, Int(band.high / binWidth)))
@@ -361,11 +375,24 @@ private final class SpectrumStore: @unchecked Sendable {
     /// sits some 30dB under bass — so one shared window would peg the low bars and
     /// leave the high ones flat on the floor. The windows below were calibrated
     /// from real material so every bar spends its time in the visible middle.
+    ///
+    /// The first four feed the track-list bars and the onset detectors. The
+    /// last six split the spectrum more finely for the background — kick, bass
+    /// line, low mids, voice, presence, air — and start from windows
+    /// interpolated from the same calibration; each window then tracks its own
+    /// band anyway.
     private static let bandEdges: [(low: Float, high: Float, floorDB: Float, ceilingDB: Float)] = [
         (60, 250, -44, -20),
         (250, 800, -46, -26),
         (800, 2_500, -62, -36),
         (2_500, 8_000, -72, -50),
+        // Background bands.
+        (40, 120, -44, -18),
+        (120, 300, -44, -20),
+        (300, 800, -46, -26),
+        (800, 2_000, -60, -34),
+        (2_000, 5_000, -68, -44),
+        (5_000, 12_000, -76, -54),
     ]
 
     /// Envelope time constants in seconds: rise fast so transients register,
@@ -484,7 +511,7 @@ private final class SpectrumStore: @unchecked Sendable {
 
         pendingBass *= expf(-dt / 0.15)
         pendingMelody *= expf(-dt / 0.15)
-        for i in 0..<AudioSpectrum.bandCount {
+        for i in 0..<Self.totalBands {
             let lo = Int(binLo[i])
             let hi = Int(binHi[i])
             guard hi >= lo else { continue }
@@ -495,17 +522,20 @@ private final class SpectrumStore: @unchecked Sendable {
             if mean > 1e-7 { sawSignal = true }
 
             let db = 20 * log10f(max(mean, 1e-9))
-            // Log compression makes changes in softer partials useful without
-            // letting a loud sustained fundamental dominate the onset measure.
-            var flux: Float = 0
-            for bin in lo...hi {
-                let compressed = log1pf(magnitudes[bin] * 1000)
-                flux += max(0, compressed - previousMagnitudes[bin])
+            // Onsets come from the bar bands only.
+            if i < AudioSpectrum.bandCount {
+                // Log compression makes changes in softer partials useful without
+                // letting a loud sustained fundamental dominate the onset measure.
+                var flux: Float = 0
+                for bin in lo...hi {
+                    let compressed = log1pf(magnitudes[bin] * 1000)
+                    flux += max(0, compressed - previousMagnitudes[bin])
+                }
+                flux /= Float(hi - lo + 1)
+                let onset = detectors[i].advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
+                if i == 0 { pendingBass = max(pendingBass, onset) }
+                if i == 1 || i == 2 { pendingMelody = max(pendingMelody, onset) }
             }
-            flux /= Float(hi - lo + 1)
-            let onset = detectors[i].advance(flux: flux, audible: db > Self.silenceDB, delta: dt)
-            if i == 0 { pendingBass = max(pendingBass, onset) }
-            if i == 1 || i == 2 { pendingMelody = max(pendingMelody, onset) }
 
             // Move the window's edges toward what this band is actually doing:
             // snap out to a new extreme, creep back in otherwise.

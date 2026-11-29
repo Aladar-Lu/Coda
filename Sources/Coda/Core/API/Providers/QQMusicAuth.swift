@@ -508,6 +508,23 @@ final class QQMusicAuth: ObservableObject {
 
     /// Renew this long before musickey expires; the old key keeps working meanwhile.
     static let renewalLeadTime: TimeInterval = 6 * 60 * 60
+    /// Playback asks for a forced renewal at most this often, so a song the account
+    /// simply cannot play never rotates the key on every attempt.
+    static let playbackRenewalInterval: TimeInterval = 10 * 60
+    @MainActor
+    private var playbackRenewalAt: Date?
+
+    /// Renews the key after QQ ignored the login on a playback request.
+    @MainActor
+    func refreshCredentialForPlayback(api: QQMusicAPI = .shared) async -> Bool {
+        if let refreshTask { return await refreshTask.value }
+        if let last = playbackRenewalAt, Date().timeIntervalSince(last) < Self.playbackRenewalInterval { return false }
+        playbackRenewalAt = Date()
+        guard await refreshCredentialIfNeeded(force: true, api: api) else { return false }
+        if AccountStore.shared.provider == .qq { try? MusicAccountManager.shared.rememberCurrent() }
+        return true
+    }
+
     /// After a failed renewal, wait this long instead of retrying on every request.
     static let renewalRetryDelay: TimeInterval = 5 * 60
 

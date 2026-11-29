@@ -23,6 +23,10 @@ final class LyricsCursor: ObservableObject {
     private var advanceTime: TimeInterval = 0
     private var timeOffset: TimeInterval = 0
     private var transition: Task<Void, Never>?
+    private var lastSample = Date.distantPast
+
+    /// Larger differences are seeks or stalls and take effect at once.
+    private static let slewLimit: TimeInterval = 0.12
 
     var playbackTime: TimeInterval { clock.position(duration: duration) + timeOffset }
 
@@ -45,12 +49,25 @@ final class LyricsCursor: ObservableObject {
             lines = lyrics?.synchronizedLines ?? []
             indicesByID = Dictionary(uniqueKeysWithValues: lines.enumerated().map { ($0.element.id, $0.offset) })
         }
+        // The engine reports whole render blocks, so samples jitter around the
+        // true position. Snapping to each one stutters the wipe and can bounce
+        // focus back across a line boundary; slew small errors, never reversing.
+        var anchor = time
+        if !changed, timeOffset == self.timeOffset, advanceTime == self.advanceTime,
+           nextRate > 0, self.rate > 0 {
+            let projected = clock.position(at: date, duration: self.duration)
+            let drift = time - projected
+            if abs(drift) < Self.slewLimit {
+                let elapsed = max(date.timeIntervalSince(lastSample), 0)
+                anchor = projected + max(drift * 0.08, -elapsed * self.rate * 0.5)
+            }
+        }
+        lastSample = date
         self.duration = duration
         self.advanceTime = advanceTime
         self.timeOffset = timeOffset
         self.rate = nextRate
-        // Reanchor the lyric clock to the engine sample before projecting the position.
-        clock.reanchor(to: time, rate: nextRate, at: date)
+        clock.reanchor(to: anchor, rate: nextRate, at: date)
         let current = publishPosition(at: date)
         if changed || stateChanged || transition == nil
             || previous.nextTransitionTime != current.nextTransitionTime {

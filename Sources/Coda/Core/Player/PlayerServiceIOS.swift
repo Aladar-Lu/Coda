@@ -243,6 +243,10 @@ final class PlayerService: ObservableObject {
     private var lyricsLoad: (trackID: Int, generation: Int, requestID: UUID, task: Task<Void, Never>)?
     private var consecutiveFailures = 0
     private var attemptedUnblockSources: Set<AudioSourceID> = []
+    /// Why the current track's sources failed so far, for the final message.
+    private var playbackFailure: PlaybackFailure?
+    /// The unblock loop owns failures of the stream it is opening.
+    private var openingUnblockGeneration: Int?
     @Published private(set) var currentUnblockSourceID: AudioSourceID?
     /// The resolve generation that already spent its one reload after a
     /// failed item, so a reload that fails too gives up instead of looping.
@@ -283,6 +287,8 @@ final class PlayerService: ObservableObject {
 
     private enum ResolvedURLLoadResult {
         case loaded
+        /// The stream was still wanted but could not be opened.
+        case failed
         case superseded
     }
 
@@ -300,11 +306,16 @@ final class PlayerService: ObservableObject {
 
         #if os(iOS)
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+            try setSessionCategory(mixing: sessionMixesWithOthers)
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             print("Failed to activate audio session: \(error)")
         }
+        // @Published delivers before the setting is stored; apply afterwards.
+        mixSettingObservation = SettingsManager.shared.$mixWithOtherApps
+            .removeDuplicates().dropFirst().sink { [weak self] _ in
+                Task { @MainActor in self?.applyMixSetting() }
+            }
 
         // Resume after interruptions (phone calls, WeChat voice messages, …).
         NotificationCenter.default.addObserver(
@@ -377,6 +388,37 @@ final class PlayerService: ObservableObject {
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
+    private var sessionMixesWithOthers = SettingsManager.shared.mixWithOtherApps
+    private var mixSettingObservation: AnyCancellable?
+
+    /// The long-form policy and `mixWithOthers` cannot be combined.
+    private func setSessionCategory(mixing: Bool) throws {
+        try AVAudioSession.sharedInstance().setCategory(
+            .playback, mode: .default,
+            policy: mixing ? .default : .longFormAudio,
+            options: mixing ? .mixWithOthers : [])
+    }
+
+    private func applyMixSetting() {
+        let mixing = SettingsManager.shared.mixWithOtherApps
+        guard mixing != sessionMixesWithOthers else { return }
+        // Changing the policy can reroute the output: stop the hardware first
+        // and let the resume reactivate the session and restart the engine.
+        let resumes = engine.state == .playing
+        if resumes { engine.pause() }
+        do {
+            try setSessionCategory(mixing: mixing)
+            sessionMixesWithOthers = mixing
+        } catch {
+            // Keep the previous behavior, and the switch in step with it.
+            SettingsManager.shared.mixWithOtherApps = sessionMixesWithOthers
+            ToastCenter.shared.show("无法切换播放方式，请稍后重试")
+        }
+        guard resumes else { return }
+        engine.play()
+        isPlaying = engine.state == .playing || engine.state == .loading
+        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+    }
 
     private func handleAudioInterruption(_ note: Notification) {
         guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -1129,6 +1171,7 @@ final class PlayerService: ObservableObject {
         unblockSource = nil
         currentUnblockSourceID = nil
         attemptedUnblockSources.removeAll()
+        playbackFailure = nil
         isTrial = false
         lyrics = nil
         resolvedLyricsSource = nil
@@ -1175,13 +1218,13 @@ final class PlayerService: ObservableObject {
         let settings = SettingsManager.shared
         // Resolve the real highest tier before choosing a local cache key. A
         // lower-tier prefetch must never silently override "always highest".
-        var highestSource: SongURLData?
+        // Qishui decrypts a whole file per request, so it is asked only once nothing local plays.
+        var official: PlaybackSourceResolver.Official?
         if settings.alwaysHighestAudioQuality, networkState.connected, track.platformSong?.source != .qishui {
-            highestSource = try? await NeteaseAPI.preferredSongURL(id: track.id,
-                quality: settings.preferredPlaybackQuality, alwaysHighest: true)
+            official = await PlaybackSourceResolver.official(track)
             guard generation == resolveGeneration else { return }
         }
-        let quality = highestSource?.resolvedAudioQuality?.rawValue ?? highestSource?.level ?? settings.preferredPlaybackQuality.rawValue
+        let quality = official?.data?.resolvedAudioQuality?.rawValue ?? official?.data?.level ?? settings.preferredPlaybackQuality.rawValue
         let cacheEnabled = SettingsManager.shared.enableAudioCache && !skipsLocalCopies
 
         // A downloaded copy beats the network, and is all there is without one.
@@ -1232,56 +1275,29 @@ final class PlayerService: ObservableObject {
             return
         }
 
-        var data: SongURLData?
-        var qishuiRefusal: Error?
-        do {
-            if let highestSource {
-                data = highestSource
-            } else {
-                data = try await NeteaseAPI.preferredSongURL(id: track.id,
-                    quality: SettingsManager.shared.preferredPlaybackQuality,
-                    alwaysHighest: SettingsManager.shared.alwaysHighestAudioQuality)
+        let answer: PlaybackSourceResolver.Official
+        if let official { answer = official } else { answer = await PlaybackSourceResolver.official(track) }
+        guard generation == resolveGeneration else { return }
+        if answer.isConnectivityFailure {
+            // A download covers a request that died on the network. Anything
+            // else goes on to the other sources, then the cache.
+            if let lease = await acquireOfflineLease(for: track, generation: generation, anyQuality: true) {
+                await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
+                return
             }
-        } catch {
             guard generation == resolveGeneration else { return }
-            if track.platformSong?.source == .qishui {
-                // Without membership or rights, look for the song elsewhere.
-                guard (error as? QishuiError)?.invitesUnblock == true else {
-                    isPlaying = false
-                    ToastCenter.shared.show(error.localizedDescription)
-                    return
-                }
-                qishuiRefusal = error
-            } else if ConnectivityFailure.matches(error) {
-                // A download covers a request that died on the network. Anything
-                // else keeps upstream's path: third-party sources, then the cache.
-                if let lease = await acquireOfflineLease(for: track, generation: generation, anyQuality: true) {
-                    await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
-                    return
-                }
+            if usesOfflineQueue {
+                if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
                 guard generation == resolveGeneration else { return }
-                if usesOfflineQueue {
-                    if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
-                    guard generation == resolveGeneration else { return }
-                    unavailableOffline(track, generation: generation)
-                    return
-                }
+                unavailableOffline(track, generation: generation)
+                return
             }
         }
-        guard generation == resolveGeneration else { return }
 
-        var resolvedURL: URL?
-        if let urlString = data?.url {
-            resolvedURL = track.playbackURL(urlString)
-        }
-
-        // NetEase refused the request. Try other providers.
-        if resolvedURL == nil || data?.freeTrialInfo != nil {
-            if await resolveAndLoadUnblocked(track, generation: generation, resumeAt: resumeAt) { return }
-        }
-        guard generation == resolveGeneration else { return }
-
-        guard let url = resolvedURL else {
+        // The same chain for every platform: its own stream, then imported
+        // sources and the other platforms, then the cache or a preview.
+        guard let resolution = await openResolvedSource(track, official: answer, generation: generation, resumeAt: resumeAt) else { return }
+        guard let url = resolution.url else {
             if cacheEnabled, await loadFallbackCache(
                 for: track,
                 generation: generation,
@@ -1289,9 +1305,11 @@ final class PlayerService: ObservableObject {
             ) {
                 return
             }
-            handleUnplayable(track, reason: qishuiRefusal?.localizedDescription)
+            guard generation == resolveGeneration else { return }
+            handleUnplayable(track)
             return
         }
+        let data = resolution.data
 
         servedQuality = data?.resolvedAudioQuality?.rawValue ?? data?.level
         servedQishuiQualityOption = track.platformSong?.source == .qishui ? data?.qishuiQualityOption : nil
@@ -1303,54 +1321,74 @@ final class PlayerService: ObservableObject {
         _ = await loadResolvedURL(track, url: url, durationMS: data?.time, generation: generation, resumeAt: resumeAt)
     }
 
-    private func resolveAndLoadUnblocked(
+    /// Resolves the track and opens replacement streams one after another until
+    /// one plays. Returns nil when that happened (or the track was replaced),
+    /// otherwise what is left: the platform's own stream, or nothing.
+    private func openResolvedSource(
         _ track: Track,
+        official: PlaybackSourceResolver.Official,
         generation: Int,
         requiresActivePlayback: Bool = false,
         resumeAt: TimeInterval = 0
-    ) async -> Bool {
-        guard generation == resolveGeneration,
-              !requiresActivePlayback || isPlaying
-        else { return false }
+    ) async -> PlaybackSourceResolver.Resolution? {
+        while true {
+            guard generation == resolveGeneration, !requiresActivePlayback || isPlaying else { return nil }
+            let resolution = await PlaybackSourceResolver.resolve(track, official: official, excluding: attemptedUnblockSources)
+            guard generation == resolveGeneration, !requiresActivePlayback || isPlaying else { return nil }
+            attemptedUnblockSources.formUnion(resolution.attemptedSources)
+            noteFailure(resolution.failure)
+            guard let unblocked = resolution.unblock else { return resolution }
 
-        let resolution = await UnblockResolver.resolve(
-            track,
-            quality: SettingsManager.shared.preferredPlaybackQuality,
-            excluding: attemptedUnblockSources
-        )
-        attemptedUnblockSources.formUnion(resolution.attemptedSources)
-        guard let unblocked = resolution.source else { return false }
-        guard generation == resolveGeneration,
-              !requiresActivePlayback || isPlaying
-        else { return false }
-
-        currentUnblockSourceID = unblocked.id
-        unblockSource = unblocked.displayName
-        externalQualityTitle = unblocked.title
-        externalBitrate = unblocked.bitrate
-        reportingBitrate = unblocked.bitrate.map { $0 / 1000 }
-        servedQishuiQualityOption = nil
-        servedQuality = unblocked.quality?.rawValue
-        isTrial = false
-
-        let loadResult = await loadResolvedURL(
-            track,
-            url: unblocked.url,
-            durationMS: nil,
-            generation: generation,
-            resumeAt: resumeAt
-        )
-        guard case .loaded = loadResult else { return false }
-
-        return true
+            currentUnblockSourceID = unblocked.id
+            unblockSource = unblocked.displayName
+            externalQualityTitle = unblocked.title
+            externalBitrate = unblocked.bitrate
+            reportingBitrate = unblocked.bitrate.map { $0 / 1000 }
+            servedQishuiQualityOption = nil
+            servedQuality = unblocked.quality?.rawValue
+            isTrial = false
+            openingUnblockGeneration = generation
+            let result = await loadResolvedURL(track, url: unblocked.url, durationMS: nil,
+                                               generation: generation, resumeAt: resumeAt)
+            if openingUnblockGeneration == generation { openingUnblockGeneration = nil }
+            guard case .failed = result else { return nil }
+            noteFailure(source: unblocked.id, reason: engine.error.map(PlaybackFailure.describe)
+                        ?? String(localized: "音频无法播放"))
+            currentUnblockSourceID = nil
+            unblockSource = nil
+            externalQualityTitle = nil
+            externalBitrate = nil
+            reportingBitrate = nil
+            servedQuality = nil
+            clearEngine()
+            releaseCurrentPlaybackResources()
+            AudioSpectrum.shared.beginPreparing()
+        }
     }
 
-    private func handleUnplayable(_ track: Track, reason explicitReason: String? = nil) {
+    /// Keeps the first answer of each source: a later pass excludes the ones already tried.
+    private func noteFailure(_ failure: PlaybackFailure) {
+        guard let previous = playbackFailure else { playbackFailure = failure; return }
+        var merged = PlaybackFailure(platform: previous.platform, official: failure.official ?? previous.official,
+                                     sources: previous.sources)
+        for item in failure.sources where !merged.sources.contains(where: { $0.source == item.source }) {
+            merged.sources.append(item)
+        }
+        playbackFailure = merged
+    }
+
+    private func noteFailure(source: AudioSourceID, reason: String) {
+        guard var failure = playbackFailure else { return }
+        failure.sources.removeAll { $0.source == source }
+        failure.sources.append(.init(source: source, reason: reason))
+        playbackFailure = failure
+    }
+
+    private func handleUnplayable(_ track: Track) {
         consecutiveFailures += 1
-        let reason = explicitReason ?? track.playability(privilege: nil,
-                                       isLoggedIn: AccountStore.shared.isLoggedIn,
-                                       vipType: AccountStore.shared.vipType).reason
-        ToastCenter.shared.show(String(localized: "《\(track.name)》无法播放\(reason.map { "：\($0)" } ?? "")"))
+        let failure = playbackFailure ?? PlaybackFailure(
+            platform: PlaybackSourceResolver.platformName(track), official: String(localized: "没有返回播放地址"))
+        ToastCenter.shared.show(failure.message(for: track))
         guard isPlaying else {
             clearEngine()
             releaseCurrentPlaybackResources()
@@ -1485,9 +1523,9 @@ final class PlayerService: ObservableObject {
                 guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
                 // A quality replacement owns its rollback. It must not trigger
                 // the ordinary failure path that may advance to another song.
-                guard !self.isReplacingQualityStream else { return }
+                guard !self.isReplacingQualityStream, self.openingUnblockGeneration != generation else { return }
                 if let sourceID {
-                    self.handleUnblockItemFailure(track: track, generation: generation, sourceID: sourceID)
+                    self.handleUnblockItemFailure(track: track, generation: generation, sourceID: sourceID, error: error)
                 } else {
                     self.handleItemFailure(track: track, generation: generation, remoteURL: remoteURL,
                                            durationMS: durationMS, error: error)
@@ -1518,19 +1556,22 @@ final class PlayerService: ObservableObject {
             if isPlaying { scrobbleStartIfNeeded() }
             zzTrace("install loaded t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
         }
-        return loaded ? .loaded : .superseded
+        return loaded ? .loaded : .failed
     }
 
     private func handleUnblockItemFailure(
         track: Track,
         generation: Int,
-        sourceID: AudioSourceID
+        sourceID: AudioSourceID,
+        error: Error
     ) {
         guard generation == resolveGeneration,
               currentTrack?.id == track.id,
               currentUnblockSourceID == sourceID
         else { return }
 
+        noteFailure(source: sourceID, reason: PlaybackFailure.describe(error))
+        let resumeAt = progress > 1 ? progress : 0
         currentUnblockSourceID = nil
         unblockSource = nil
         clearEngine()
@@ -1540,19 +1581,26 @@ final class PlayerService: ObservableObject {
         guard isPlaying else {
             return
         }
+        openAnotherSource(track, generation: generation, reason: nil, requiresActivePlayback: true, resumeAt: resumeAt)
+    }
 
+    /// The stream that was playing is beyond saving: try every source not yet
+    /// tried, or say why nothing plays.
+    private func openAnotherSource(_ track: Track, generation: Int, reason: Error?,
+                                   requiresActivePlayback: Bool, resumeAt: TimeInterval) {
         Task {
-            let loaded = await resolveAndLoadUnblocked(
-                track,
-                generation: generation,
-                requiresActivePlayback: true
-            )
-            guard isPlaying else { return }
-            guard loaded else {
-                guard generation == resolveGeneration else { return }
-                handleUnplayable(track)
+            if let reason, ConnectivityFailure.matches(reason),
+               let lease = await acquireOfflineLease(for: track, generation: generation, anyQuality: true) {
+                await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
                 return
             }
+            guard generation == resolveGeneration else { return }
+            let official = PlaybackSourceResolver.Official(error: reason)
+            guard let rest = await openResolvedSource(track, official: official, generation: generation,
+                                                      requiresActivePlayback: requiresActivePlayback,
+                                                      resumeAt: resumeAt) else { return }
+            guard generation == resolveGeneration, rest.url == nil else { return }
+            handleUnplayable(track)
         }
     }
 
@@ -1587,20 +1635,17 @@ final class PlayerService: ObservableObject {
         let connectivity = error.map(ConnectivityFailure.matches) ?? false
 
         guard itemRetryGeneration != generation else {
-            if connectivity {
+            if connectivity, usesOfflineQueue {
                 handleConnectivityItemFailure(track: track, generation: generation)
                 return
             }
-            Task {
-                guard await resolveAndLoadUnblocked(track, generation: generation) else {
-                    guard generation == resolveGeneration else { return }
-                    handleUnplayable(track)
-                    return
-                }
-            }
+            openAnotherSource(track, generation: generation, reason: error, requiresActivePlayback: false,
+                              resumeAt: progress > 1 ? progress : 0)
             return
         }
         itemRetryGeneration = generation
+        // The reload must not be handed the address that just failed.
+        if track.platformSong?.source == .qq { QQMusicAPI.shared.discardPlaybackAddresses() }
         let twin = remoteURL.flatMap { url in
             error.flatMap { NeteaseCDNHost.failover(from: url, after: $0) }
         }

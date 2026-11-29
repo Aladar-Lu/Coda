@@ -15,9 +15,6 @@ struct SettingsView: View {
     /// Edit mode for the whole Form; only the custom-source section turns it on, to reorder.
     @State private var editMode: EditMode = .inactive
     #endif
-    #if DEBUG
-    @State private var showsOnboardingPreview = false
-    #endif
 
     /// iPhone presents settings in a sheet with its own stack; Mac and iPad
     /// show them in the main content column and push shared destinations.
@@ -42,15 +39,37 @@ struct SettingsView: View {
         Form {
             Group {
                 MusicAccountsSection(presentation: accountsPresentation)
-                #if DEBUG
-                TemporarySettingsSection(showOnboarding: { showsOnboardingPreview = true })
-                #endif
                 #if os(macOS)
 
                 AutoMixSettingsSection()
                 #endif
 
                 CustomSourcesSection(presentation: customSourcesPresentation)
+
+                #if os(iOS)
+                Section("杂项") {
+                    Toggle(isOn: $settings.keepNowPlayingAwake) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+                            Text("播放页常亮")
+                            Text("停留在播放页时屏幕不会自动锁定")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityLabel("播放页常亮")
+                    .accessibilityHint("停留在播放页时屏幕不会自动锁定")
+                    Toggle(isOn: $settings.mixWithOtherApps) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+                            Text("允许与其他应用同时播放")
+                            Text("锁屏、控制中心与车载将不显示播放的歌曲")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityLabel("允许与其他应用同时播放")
+                    .accessibilityHint("锁屏、控制中心与车载将不显示播放的歌曲")
+                }
+                #endif
 
                 #if os(macOS)
                 Section("外观") {
@@ -102,13 +121,6 @@ struct SettingsView: View {
         .storageSpaceHost(model: storageModel, pendingDeletion: $pendingStorageDeletion,
                           automaticLimitMB: $automaticCacheLimitMB)
         .sheet(isPresented: $showsDisclaimer) { DisclaimerView() }
-        #if DEBUG
-        .sheet(isPresented: $showsOnboardingPreview) {
-            // Preview: never changes the accepted disclaimer version or completion state.
-            OnboardingView(onDeclineDisclaimer: { showsOnboardingPreview = false },
-                           onFinish: { showsOnboardingPreview = false })
-        }
-        #endif
         .navigationDestination(for: SettingsPage.self) { page in
             switch page {
             case .licenses:

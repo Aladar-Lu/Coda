@@ -169,6 +169,13 @@ struct CustomSourcesSection: View {
                 offsets.map { store.sources[$0] }.forEach { store.remove($0.id) }
             }
 
+            if store.hasEnabledSources {
+                Button { store.measureLatencies() } label: {
+                    actionLabel(store.isMeasuringLatency ? "正在检测延迟…" : "检测延迟", systemImage: "speedometer")
+                }
+                .modifier(AccountActionStyle())
+                .disabled(store.isMeasuringLatency)
+            }
             Button {
                 fileImporter.present(CustomSourcesPresentation.scriptContentTypes, asCopy: true,
                                      allowsMultipleSelection: true) { [presentation] in
@@ -235,6 +242,7 @@ struct CustomSourcesSection: View {
                         HStack(spacing: 6) {
                             availabilityDot(source)
                             Text(source.name)
+                            latency(source)
                         }
                         if let detail = Self.detail(source) {
                             Text(detail)
@@ -269,6 +277,13 @@ struct CustomSourcesSection: View {
                 Task { await store.reload(source.id) }
             } label: {
                 Label("重新加载", systemImage: "arrow.clockwise")
+            }
+            if source.isEnabled {
+                Button {
+                    store.measureLatency(source.id)
+                } label: {
+                    Label("检测延迟", systemImage: "speedometer")
+                }
             }
             if let address = source.sourceURL {
                 Button {
@@ -361,6 +376,45 @@ struct CustomSourcesSection: View {
                          accessibilityLabel: String(localized: "音源状态：\(label)"))
     }
 
+    /// "320 ms" beside the name, colored by how long a song would take to start.
+    @ViewBuilder
+    private func latency(_ source: CustomSource) -> some View {
+        switch store.latencies[source.id] {
+        case .measuring:
+            ProgressView()
+                .controlSize(.mini)
+                .accessibilityLabel("正在检测延迟…")
+        case .measured(let milliseconds):
+            Text(verbatim: "\(milliseconds) ms")
+                .font(Theme.Typography.caption.monospacedDigit())
+                .foregroundStyle(Self.latencyColor(milliseconds))
+                .fixedSize()
+                .help("从请求播放地址到收到音频数据的时间")
+                .accessibilityLabel("延迟 \(milliseconds) 毫秒")
+        case .failed:
+            Text("检测失败")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.red)
+                .fixedSize()
+        case nil:
+            EmptyView()
+        }
+    }
+
+    static func latencyColor(_ milliseconds: Int) -> Color {
+        switch milliseconds {
+        case ..<1000: return .green
+        case ..<3000: return .orange
+        default: return .red
+        }
+    }
+
+    /// Why the latency check failed; shown only when the script itself loaded.
+    private func latencyFailure(_ source: CustomSource) -> String? {
+        if case .failed(let message) = store.latencies[source.id] { return message }
+        return nil
+    }
+
     @ViewBuilder
     private func status(_ source: CustomSource) -> some View {
         switch store.statuses[source.id] ?? .idle {
@@ -378,6 +432,12 @@ struct CustomSourcesSection: View {
                 Text(summary)
                     .font(Theme.Typography.caption)
                     .foregroundStyle(.secondary)
+            }
+            if let message = latencyFailure(source) {
+                Text(message)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
             }
         }
     }

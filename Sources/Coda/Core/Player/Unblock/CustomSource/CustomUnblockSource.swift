@@ -20,36 +20,85 @@ struct CustomUnblockSource: UnblockSource {
 
     func isSignedIn() async -> Bool { false }
 
+    /// What went wrong, per script: the first platform tried is the track's own
+    /// (or the closest to it), so its answer says the most.
+    struct Failure: LocalizedError {
+        var reasons: [(script: String, reason: String)]
+        var errorDescription: String? {
+            reasons.prefix(3).map { "「\($0.script)」\($0.reason)" }.joined(separator: "；")
+        }
+    }
+
     func resolve(_ query: UnblockQuery, quality: AudioQuality) async throws -> UnblockStream? {
-        let ids = await CustomSourceStore.shared.enabledSources.map(\.id)
-        var lastError: Error?
-        for sourceID in ids {
+        try await resolve(query, quality: quality, store: .shared)
+    }
+
+    func resolve(_ query: UnblockQuery, quality: AudioQuality, store: CustomSourceStore) async throws -> UnblockStream? {
+        let scripts = await store.enabledSources
+        var failure = Failure(reasons: [])
+        for script in scripts {
             try Task.checkCancellation()
-            let runtime: LXScriptRuntime
-            let capabilities: LXScriptRuntime.Capabilities
             do {
-                (runtime, capabilities) = try await CustomSourceStore.shared.runtime(for: sourceID)
+                let (runtime, capabilities) = try await store.runtime(for: script.id)
+                return try await Self.resolve(query, quality: quality, runtime: runtime, capabilities: capabilities)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                lastError = error
+                failure.reasons.append((script.name, PlaybackFailure.describe(error)))
+            }
+        }
+        if failure.reasons.isEmpty { return nil }
+        throw failure
+    }
+
+    /// One script: every platform it declares, each from the wanted tier down.
+    private static func resolve(_ query: UnblockQuery, quality: AudioQuality, runtime: LXScriptRuntime,
+                                capabilities: LXScriptRuntime.Capabilities) async throws -> UnblockStream {
+        let platforms = platforms(for: query.origin, declared: capabilities)
+        guard !platforms.isEmpty else {
+            throw UnblockMiss.noStream(String(localized: "脚本不支持可匹配的平台"))
+        }
+        var firstError: Error?
+        for platform in platforms {
+            let info: [String: Any]
+            do {
+                guard let found = try await musicInfo(platform: platform, query: query) else {
+                    firstError = firstError ?? UnblockMiss.noStream("\(platformName(platform)) \(PlaybackFailure.describe(UnblockMiss.noMatch))")
+                    continue
+                }
+                info = found
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                firstError = firstError ?? UnblockMiss.noStream("\(platformName(platform)) \(PlaybackFailure.describe(error))")
                 continue
             }
-            for platform in Self.platforms(for: query.origin, declared: capabilities) {
+            // Many scripts fail, rather than step down, when a song lacks the tier.
+            for token in tokens(for: quality, declared: capabilities[platform] ?? []) {
                 try Task.checkCancellation()
                 do {
-                    guard let info = try await Self.musicInfo(platform: platform, query: query) else { continue }
-                    let token = Self.token(for: quality, declared: capabilities[platform] ?? [])
                     let address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
-                    if let stream = await Self.stream(address, durationMS: query.durationMS) { return stream }
+                    return try await stream(address, durationMS: query.durationMS)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    lastError = error
+                    firstError = firstError ?? UnblockMiss.noStream("\(platformName(platform)) \(PlaybackFailure.describe(error))")
+                    // A server that does not answer will not answer for a lower tier.
+                    if case LXScriptRuntime.RuntimeError.requestTimedOut = error { break }
                 }
             }
         }
-        // An error means "try again later"; only a clean miss is remembered.
-        if let lastError { throw lastError }
-        return nil
+        throw firstError ?? UnblockMiss.noMatch
+    }
+
+    private static func platformName(_ platform: String) -> String {
+        switch platform {
+        case "wy": return MusicProvider.netease.name
+        case "tx": return MusicProvider.qq.name
+        case "kg": return MusicProvider.kugou.name
+        case "kw": return String(localized: "酷我音乐")
+        default: return platform
+        }
     }
 
     func qualityOptions(_ query: UnblockQuery) async throws -> [AudioQualityOption] {
@@ -69,7 +118,8 @@ struct CustomUnblockSource: UnblockSource {
         case .netease: "wy"
         case .qq: "tx"
         case .kugou: "kg"
-        case .qishui, .bodian: nil
+        case .bodian: "kw"
+        case .qishui: nil
         }
         let order = (own.map { [$0] } ?? []) + searchablePlatforms.filter { $0 != own }
         return order.filter { declared[$0] != nil }
@@ -88,6 +138,14 @@ struct CustomUnblockSource: UnblockSource {
         let known = tokenOrder.filter(declared.contains)
         guard !known.isEmpty, let limit = tokenOrder.firstIndex(of: wanted) else { return wanted }
         return known.last { tokenOrder.firstIndex(of: $0)! <= limit } ?? known[0]
+    }
+
+    /// The tier from `token`, then each basic tier below it.
+    static func tokens(for quality: AudioQuality, declared: [String]) -> [String] {
+        let first = token(for: quality, declared: declared)
+        let available = tokenOrder.filter { declared.isEmpty || declared.contains($0) }
+        guard let limit = tokenOrder.firstIndex(of: first) else { return [first] }
+        return [first] + available.filter { tokenOrder.firstIndex(of: $0)! < limit }.reversed()
     }
 
     // MARK: - Song IDs
@@ -142,6 +200,9 @@ struct CustomUnblockSource: UnblockSource {
             info["hash"] = hash.uppercased()
             info["songmid"] = albumAudioID ?? hash.uppercased()
             info["albumAudioId"] = albumAudioID ?? ""
+        case "kw":
+            guard let id = query.kuwoID else { return nil }
+            info["songmid"] = id
         default:
             return nil
         }
@@ -165,40 +226,121 @@ struct CustomUnblockSource: UnblockSource {
 
     /// Reads the first bytes of the address to learn its format and size, and
     /// drops previews: a short file over a full-length track reads as a very
-    /// low bitrate. Servers that refuse the probe still get to play.
-    static func stream(_ address: String, durationMS: Int) async -> UnblockStream? {
-        guard let url = URL(string: address) else { return nil }
-        guard let probe = await probe(url) else { return UnblockStream(url: url, quality: nil) }
+    /// low bitrate. Only a definite refusal rejects the address; a probe that
+    /// cannot connect or times out leaves the verdict to the player.
+    static func stream(_ address: String, durationMS: Int) async throws -> UnblockStream {
+        guard let url = LXScriptRuntime.url(address), url.host != nil else {
+            throw UnblockMiss.noStream(String(localized: "返回的播放地址无效"))
+        }
+        guard let (file, bitrate) = try await audioFile(at: url, durationMS: durationMS) else {
+            return UnblockStream(url: url, quality: nil)
+        }
         let seconds = Double(durationMS) / 1000
-        let bitrate = AudioQualityOption.estimatedBitrate(byteCount: probe.byteCount, durationSeconds: seconds)
-        if let bitrate, bitrate < minimumBitrate { return nil }
-        let served = AudioQualityCheck.flacTier(header: probe.header)
+        let served = AudioQualityCheck.flacTier(header: file.header)
             ?? AudioQualityCheck.lossyTier(bitrate: bitrate.map { $0 * 0.95 })
         let title = served.map {
             AudioQualityOption.unifiedTitle(quality: $0, reportedBitrate: nil,
-                                            byteCount: probe.byteCount, durationSeconds: seconds)
+                                            byteCount: file.byteCount, durationSeconds: seconds)
         }
         return UnblockStream(url: url, quality: served, bitrate: bitrate.map { Int($0) }, title: title)
     }
 
+    /// The probed file, or nil when the probe could not connect.
+    private static func audioFile(at url: URL, durationMS: Int) async throws -> (file: Probe, bitrate: Double?)? {
+        var probe = await probe(url, ranged: true)
+        // Some servers refuse a range but serve the file.
+        if case .refused = probe { probe = await Self.probe(url, ranged: false) }
+        let file: Probe
+        switch probe {
+        case .file(let found): file = found
+        case .refused(let status):
+            throw UnblockMiss.noStream(String(localized: "播放地址已失效（HTTP \(status)）"))
+        case .notAudio: throw UnblockMiss.noStream(String(localized: "返回的不是音频文件"))
+        case .unknown: return nil
+        }
+        let seconds = Double(durationMS) / 1000
+        let bitrate = AudioQualityOption.estimatedBitrate(byteCount: file.byteCount, durationSeconds: seconds)
+        // AAC in MP4 sounds full at rates where an MP3 could only be a preview.
+        let minimum = file.isMP4 ? minimumBitrate / 2 : minimumBitrate
+        if let bitrate, bitrate < minimum { throw UnblockMiss.noStream(String(localized: "仅提供试听片段")) }
+        return (file, bitrate)
+    }
+
+    // MARK: - Latency
+
+    /// A long-standing song on every platform, asked for when measuring latency.
+    static let latencyQuery: UnblockQuery = {
+        var query = UnblockQuery(origin: .netease, title: "海阔天空", artists: ["Beyond"], album: "海阔天空",
+                                 durationMS: 326_000, neteaseID: 347_230)
+        query.kuwoID = "5886682"
+        return query
+    }()
+
+    /// Milliseconds from asking the script for an address to the first audio
+    /// bytes, on the first platform that answers. Includes the audio server
+    /// because some scripts build the address without any request of their own.
+    static func measureLatency(runtime: LXScriptRuntime, capabilities: LXScriptRuntime.Capabilities) async throws -> Int {
+        let platforms = (searchablePlatforms + ["kw"]).filter { capabilities[$0] != nil }
+        guard !platforms.isEmpty else {
+            throw UnblockMiss.noStream(String(localized: "脚本不支持可匹配的平台"))
+        }
+        var firstError: Error?
+        for platform in platforms {
+            try Task.checkCancellation()
+            do {
+                // Finding the song is Coda's own request, so it is not timed.
+                guard let info = try await musicInfo(platform: platform, query: latencyQuery) else {
+                    throw UnblockMiss.noMatch
+                }
+                let token = token(for: .standard, declared: capabilities[platform] ?? [])
+                let clock = ContinuousClock()
+                let start = clock.now
+                let address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
+                guard let url = LXScriptRuntime.url(address), url.host != nil else {
+                    throw UnblockMiss.noStream(String(localized: "返回的播放地址无效"))
+                }
+                guard try await audioFile(at: url, durationMS: latencyQuery.durationMS) != nil else {
+                    throw UnblockMiss.noStream(String(localized: "音频服务器没有返回数据"))
+                }
+                let elapsed = (clock.now - start).components
+                return max(1, Int(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                firstError = firstError ?? UnblockMiss.noStream("\(platformName(platform)) \(PlaybackFailure.describe(error))")
+                // A server that does not answer will not answer for another platform.
+                if case LXScriptRuntime.RuntimeError.requestTimedOut = error { break }
+            }
+        }
+        throw firstError ?? UnblockMiss.noMatch
+    }
+
+    private enum ProbeResult { case file(Probe), refused(Int), notAudio, unknown }
+
     private struct Probe {
         let header: Data
         let byteCount: Double?
+        var isMP4: Bool { header.count >= 8 && header.dropFirst(4).prefix(4).elementsEqual(Data("ftyp".utf8)) }
     }
 
-    private static func probe(_ url: URL) async -> Probe? {
-        var request = URLRequest(url: url, timeoutInterval: 6)
-        request.setValue("bytes=0-41", forHTTPHeaderField: "Range")
+    private static func probe(_ url: URL, ranged: Bool) async -> ProbeResult {
+        var request = URLRequest(url: url, timeoutInterval: 4)
+        if ranged { request.setValue("bytes=0-41", forHTTPHeaderField: "Range") }
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         guard let (bytes, response) = try? await probeSession.bytes(for: request),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+              let http = response as? HTTPURLResponse else { return .unknown }
+        guard (200...299).contains(http.statusCode) else {
+            return (400...499).contains(http.statusCode) ? .refused(http.statusCode) : .unknown
+        }
+        let type = http.mimeType?.lowercased() ?? ""
+        if type == "text/html" || type == "application/json" { return .notAudio }
         var header = Data()
         do {
             for try await byte in bytes {
                 header.append(byte)
                 if header.count == 42 { break }
             }
-        } catch { return nil }
+        } catch { return .unknown }
         let total: Double?
         if http.statusCode == 206,
            let range = http.value(forHTTPHeaderField: "Content-Range"),
@@ -209,6 +351,6 @@ struct CustomUnblockSource: UnblockSource {
         } else {
             total = nil
         }
-        return Probe(header: header, byteCount: total)
+        return .file(Probe(header: header, byteCount: total))
     }
 }
