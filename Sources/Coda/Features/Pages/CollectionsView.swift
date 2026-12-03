@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 我的收藏 — liked albums and followed artists.
 struct CollectionsView: View {
@@ -121,11 +122,19 @@ struct LibrarySectionView: View {
     let section: LibrarySection
     @EnvironmentObject private var account: AccountStore
     @State private var isLoading = true
+    @State private var draggingPlaylistID: Int?
 
     private var playlists: [PlaylistSummary] {
         if section == .subscribedPlaylists { return account.subscribedPlaylists }
         guard let liked = account.likedSongsPlaylist else { return account.createdPlaylists }
         return [liked] + account.createdPlaylists.filter { $0.id != liked.id }
+    }
+
+    /// The created-playlists grid in the user's arranged order (long-press
+    /// drag). Subscribed playlists keep their server order.
+    private var orderedPlaylists: [PlaylistSummary] {
+        guard section == .createdPlaylists else { return playlists }
+        return account.orderedCreatedPlaylists(playlists)
     }
 
     private var isEmpty: Bool {
@@ -150,7 +159,28 @@ struct LibrarySectionView: View {
                 } else {
                     CardGrid {
                         switch section {
-                        case .createdPlaylists, .subscribedPlaylists:
+                        case .createdPlaylists:
+                            // Long-press a card and drag it to reorder the grid.
+                            // A quick tap still opens the playlist.
+                            ForEach(orderedPlaylists) { playlist in
+                                NavigationLink(value: Destination.playlist(playlist.id)) {
+                                    PlaylistCoverCard(playlist: playlist, subtitle: "\(playlist.trackCount) 首")
+                                }
+                                .buttonStyle(.interactiveCard)
+                                .onDrag {
+                                    draggingPlaylistID = playlist.id
+                                    return NSItemProvider(object: "\(playlist.id)" as NSString)
+                                }
+                                .onDrop(of: [.text], delegate: CreatedPlaylistReorderDropDelegate(
+                                    playlist: playlist,
+                                    playlists: orderedPlaylists,
+                                    draggingPlaylistID: $draggingPlaylistID,
+                                    onReorder: { account.setCreatedPlaylistOrder($0) }
+                                ))
+                                .opacity(draggingPlaylistID == playlist.id ? 0.55 : 1)
+                                .animation(.easeInOut(duration: 0.15), value: draggingPlaylistID)
+                            }
+                        case .subscribedPlaylists:
                             ForEach(playlists) { playlist in
                                 NavigationLink(value: Destination.playlist(playlist.id)) {
                                     PlaylistCoverCard(playlist: playlist, subtitle: "\(playlist.trackCount) 首")
@@ -193,5 +223,35 @@ struct LibrarySectionView: View {
         case .createdPlaylists, .subscribedPlaylists: await account.refreshLibrary(force: force)
         case .albums, .artists: await account.refreshSublists(force: force)
         }
+    }
+}
+
+/// Long-press drag reordering for the created-playlists grid. While the
+/// dragged playlist hovers another card, the grid reflows live around it;
+/// dropping commits the new order (persisted per account by AccountStore).
+/// A quick tap still opens the playlist — only a held drag starts a move.
+private struct CreatedPlaylistReorderDropDelegate: DropDelegate {
+    let playlist: PlaylistSummary
+    let playlists: [PlaylistSummary]
+    @Binding var draggingPlaylistID: Int?
+    let onReorder: ([Int]) -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard let draggedID = draggingPlaylistID,
+              draggedID != playlist.id,
+              let from = playlists.firstIndex(where: { $0.id == draggedID }),
+              let to = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }
+        var ids = playlists.map(\.id)
+        ids.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+        onReorder(ids)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingPlaylistID = nil
+        return true
     }
 }

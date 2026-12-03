@@ -133,7 +133,9 @@ struct LibraryView: View {
                     .disabled(!account.provider.supports(.playlistCreation))
                 }
                 .padding(.horizontal, 16)
-                playlistShelf(phoneCreatedPlaylists)
+                // The outer shelf follows the same manual order as the
+                // created-playlists sub-page (long-press drag there).
+                playlistShelf(account.orderedCreatedPlaylists(phoneCreatedPlaylists))
                 if account.provider.supports(.playlistSubscriptions) || !account.subscribedPlaylists.isEmpty {
                     SectionHeader(title: "收藏的歌单", action: {
                         openDestination(.librarySection(.subscribedPlaylists))
@@ -280,7 +282,7 @@ struct LibraryView: View {
                         if account.createdPlaylists.isEmpty {
                             Text("还没有创建歌单").foregroundStyle(.secondary)
                         } else {
-                            playlistShelf(account.createdPlaylists)
+                            playlistShelf(account.orderedCreatedPlaylists(account.createdPlaylists))
                         }
                     } header: {
                         HStack {

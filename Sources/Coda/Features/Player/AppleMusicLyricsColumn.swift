@@ -203,6 +203,23 @@ struct AppleMusicLyricsColumn: View {
                 .mask {
                     lyricsViewportMask(height: viewport.size.height)
                 }
+                #if os(iOS)
+                .overlay(alignment: .leading) {
+                    // The controls auto-hide after 3s of inactivity. While
+                    // they are hidden, a generous left strip brings them back
+                    // with one tap anywhere along it; the strip is absent
+                    // while they are shown, so lyric taps still seek, and
+                    // dragging still scrolls. No tap-to-hide: they hide
+                    // themselves again after 3s.
+                    if let lyricsInterface, !lyricsInterface.isVisible {
+                        Color.clear
+                            .frame(width: max(96, viewport.size.width * 0.32), height: viewport.size.height)
+                            .contentShape(Rectangle())
+                            .onTapGesture { lyricsInterface.onInteraction() }
+                            .accessibilityHidden(true)
+                    }
+                }
+                #endif
                 .task(id: movement?.id) {
                     #if os(macOS)
                     await runDesktopMovement(proxy: proxy, height: viewport.size.height)

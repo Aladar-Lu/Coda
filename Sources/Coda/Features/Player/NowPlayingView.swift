@@ -608,7 +608,21 @@ struct NowPlayingView: View {
 
     @ViewBuilder
     private func portraitArtworkLink(size: CGFloat, expanded: Bool) -> some View {
-        if let album = player.currentTrack?.album, album.id != 0 {
+        if !expanded {
+            // The small cover in the lyrics header closes the lyrics and
+            // returns to the large-artwork player instead of opening the album.
+            Button {
+                showsSingleColumnLyrics = false
+            } label: {
+                Color.clear
+                    .frame(width: size, height: size)
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .noFocusRing()
+            .accessibilityLabel("关闭歌词")
+            .accessibilityIdentifier("portraitSmallArtwork")
+        } else if let album = player.currentTrack?.album, album.id != 0 {
             Button {
                 openTrackDestination(.album(album.id))
             } label: {
@@ -619,7 +633,7 @@ struct NowPlayingView: View {
             .buttonStyle(.plain)
             .noFocusRing()
             .accessibilityLabel("打开专辑：\(album.name)")
-            .accessibilityIdentifier(expanded ? "portraitLargeArtwork" : "portraitSmallArtwork")
+            .accessibilityIdentifier("portraitLargeArtwork")
         } else {
             Color.clear.frame(width: size, height: size)
                 .allowsHitTesting(false)
