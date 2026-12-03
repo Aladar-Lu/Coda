@@ -182,6 +182,9 @@ final class PlayerService: ObservableObject {
     /// tried for it, so a stream that dies mid-song moves on to the next one.
     @Published private(set) var currentUnblockSourceID: AudioSourceID?
     private var attemptedUnblockSources: Set<AudioSourceID> = []
+    /// Streams of the current track that opened but then died.
+    private var streamFailures: [UnblockResolver.Failure] = []
+    private var officialStreamError: Error?
     @Published private(set) var isTrial = false
     let clock = PlaybackClock()
     let lyricsCursor = LyricsCursor()
@@ -1390,6 +1393,8 @@ final class PlayerService: ObservableObject {
         unblockSource = nil
         currentUnblockSourceID = nil
         attemptedUnblockSources = []
+        streamFailures = []
+        officialStreamError = nil
         isTrial = false
         lyrics = nil
         resolvedLyricsSource = nil
@@ -1432,57 +1437,23 @@ final class PlayerService: ObservableObject {
         let durationMS: Int?
     }
 
-    /// The full URL-resolution chain (quality fallback → https upgrade →
-    /// unblock rescue) plus cache-key derivation — shared by playback and
+    /// The shared URL-resolution chain (`PlaybackSourceResolver`) plus cache-key derivation — shared by playback and
     /// prefetch so both always derive identical keys. Pure: no toasts, no
     /// state changes.
     private func resolveSource(for track: Track,
                                excluding excludedSources: Set<AudioSourceID> = [],
                                purpose: UnblockResolver.Purpose = .playback,
-                               onFailure: ((Error) -> Void)? = nil) async -> ResolvedSource? {
-        let settings = SettingsManager.shared
-        let quality = settings.audioQuality.rawValue
+                               official: PlaybackSourceResolver.Official? = nil,
+                               onFailure: ((PlaybackFailure) -> Void)? = nil) async -> ResolvedSource? {
+        let quality = SettingsManager.shared.audioQuality.rawValue
         let isNetease = MusicProviderContext.shared.current == .netease
-        var data: SongURLData?
-        if track.platformSong?.source == .qishui {
-            do { data = try await NeteaseAPI.songURL(ids: [track.id], level: settings.preferredPlaybackQuality.rawValue).first }
-            catch {
-                onFailure?(error)
-                // Without membership or rights, look for the song elsewhere.
-                guard (error as? QishuiError)?.invitesUnblock == true else { return nil }
-            }
-        } else if isNetease || settings.alwaysHighestAudioQuality {
-            data = try? await NeteaseAPI.preferredSongURL(id: track.id,
-                quality: settings.preferredPlaybackQuality, alwaysHighest: settings.alwaysHighestAudioQuality)
-        } else {
-            data = try? await NeteaseAPI.songURL(ids: [track.id], level: quality).first
-        }
-        if !isNetease, data?.url == nil, quality != AudioQuality.standard.rawValue {
-            data = try? await NeteaseAPI.songURL(ids: [track.id], level: AudioQuality.standard.rawValue).first
-        }
-        var url: URL?
-        var unblock: ResolvedAudioSource?
-        var attempted = Set<AudioSourceID>()
-        if let urlString = data?.url {
-            url = track.playbackURL(urlString)
-        }
-        // The platform refused the song or offers only a preview: look for
-        // the same recording elsewhere.
-        if url == nil || data?.freeTrialInfo != nil {
-            let resolution = await UnblockResolver.resolve(
-                track,
-                quality: settings.preferredPlaybackQuality,
-                excluding: excludedSources,
-                purpose: purpose
-            )
-            attempted = resolution.attemptedSources
-            if let unblocked = resolution.source {
-                url = unblocked.url
-                unblock = unblocked
-                data = nil
-            }
-        }
-        guard let url else { return nil }
+        let resolution = await PlaybackSourceResolver.resolve(
+            track, official: official, excluding: excludedSources, purpose: purpose)
+        onFailure?(resolution.failure)
+        let data = resolution.data
+        let unblock = resolution.unblock
+        let attempted = resolution.attemptedSources
+        guard let url = resolution.url else { return nil }
         let level = data?.resolvedAudioQuality?.rawValue ?? data?.level ?? unblock?.quality?.rawValue
         let ext = url.pathExtension.isEmpty ? "mp3" : url.pathExtension.lowercased()
         return ResolvedSource(
@@ -1499,12 +1470,13 @@ final class PlayerService: ObservableObject {
     }
 
     private func resolveAndLoad(_ track: Track, generation: Int,
-                                localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) async {
+                                localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0,
+                                official: PlaybackSourceResolver.Official? = nil) async {
         let resolveHighestFirst = SettingsManager.shared.alwaysHighestAudioQuality
             && MusicProviderContext.shared.current == .netease && !usesOfflineQueue
-        var sourceError: Error?
+        var failure: PlaybackFailure?
         let highestSource = resolveHighestFirst
-            ? await resolveSource(for: track, excluding: attemptedUnblockSources, onFailure: { sourceError = $0 }) : nil
+            ? await resolveSource(for: track, excluding: attemptedUnblockSources, official: official, onFailure: { failure = $0 }) : nil
         let fullOnlineQuality = highestSource.flatMap { source in
             source.isTrial || source.unblockSource != nil ? nil : source.level
         }
@@ -1530,16 +1502,16 @@ final class PlayerService: ObservableObject {
         }
         let resolved = resolveHighestFirst
             ? highestSource
-            : await resolveSource(for: track, excluding: attemptedUnblockSources, onFailure: { sourceError = $0 })
+            : await resolveSource(for: track, excluding: attemptedUnblockSources, official: official, onFailure: { failure = $0 })
         guard generation == resolveGeneration else { return }
         if let resolved { attemptedUnblockSources.formUnion(resolved.attemptedUnblockSources) }
 
         guard let resolved else {
             consecutiveFailures += 1
-            let reason = sourceError?.localizedDescription ?? track.playability(privilege: nil,
-                                           isLoggedIn: AccountStore.shared.isLoggedIn,
-                                           vipType: AccountStore.shared.vipType).reason
-            ToastCenter.shared.show(String(localized: "《\(track.name)》无法播放\(reason.map { "：\($0)" } ?? "")"))
+            let shown = merged(failure) ?? PlaybackFailure(
+                platform: PlaybackSourceResolver.platformName(track), official: String(localized: "没有返回播放地址"))
+            ToastCenter.shared.show(shown.message(for: track))
+            isBuffering = false
             guard isPlaying else { return }
             if consecutiveFailures < 5 {
                 advanceToNext(userInitiated: false)
@@ -1549,7 +1521,8 @@ final class PlayerService: ObservableObject {
             return
         }
 
-        consecutiveFailures = 0
+        // The streak ends when audio arrives, not when an address does: an
+        // address that never opens must not keep skipping through the queue.
         servedQuality = resolved.level
         servedQishuiQualityOption = resolved.qishuiQualityOption
         // The one line that would have caught the silent quality fallback: a
@@ -1592,9 +1565,7 @@ final class PlayerService: ObservableObject {
             } catch {
                 guard generation == resolveGeneration else { return }
                 isBuffering = false
-                isPlaying = false
-                engine.stop(deck: activeDeck)
-                ToastCenter.shared.show(error.localizedDescription)
+                retryNextSource(track, generation: generation, resumeAt: resumeAt, error: error)
                 return
             }
         }
@@ -1623,6 +1594,7 @@ final class PlayerService: ObservableObject {
                let fileDuration = try? engine.loadFile(
                    at: local, on: activeDeck, trimDB: loudnessTrimDB(for: cachedAnalysis),
                    peakDBFS: cachedAnalysis?.peakDBFS) {
+                consecutiveFailures = 0
                 deckLoaded = true
                 hasLocalFile = true
                 deckFiles[activeDeck] = local
@@ -1682,7 +1654,10 @@ final class PlayerService: ObservableObject {
         case .streamStalled(let deck):
             if deck == activeDeck, deckLoaded { isBuffering = true }
         case .streamResumed(let deck):
-            if deck == activeDeck, deckLoaded { isBuffering = false }
+            if deck == activeDeck, deckLoaded {
+                isBuffering = false
+                consecutiveFailures = 0
+            }
         case .streamDownloadCompleted(let deck):
             guard deck == activeDeck, deckLoaded, let key = currentCacheKey else { return }
             let generation = resolveGeneration
@@ -1704,9 +1679,9 @@ final class PlayerService: ObservableObject {
                 // was still streaming (same-track repeat) — re-run it.
                 self.schedulePrefetch()
             }
-        case .streamFailed(let deck, _):
+        case .streamFailed(let deck, let error):
             guard deck == activeDeck, deckLoaded else { return }
-            handleStreamFailure()
+            handleStreamFailure(error)
         case .transitionMidpoint(_, let to, let outcome):
             // Freeze the seam *before* adopting: from here on `currentTrack`
             // is the incoming song and the outgoing one is gone.
@@ -1723,13 +1698,13 @@ final class PlayerService: ObservableObject {
     /// Progressive playback died (parse error, mid-file network loss, format
     /// the stream parser can't resync): download the whole file instead and
     /// resume near where it stopped.
-    private func handleStreamFailure() {
+    private func handleStreamFailure(_ streamError: Error) {
         if isPlaying { isBuffering = true }
         let generation = resolveGeneration
         let resumeAt = progress
         guard let key = currentCacheKey, let remote = currentRemoteURL,
               let track = currentTrack else {
-            streamFallbackFailed()
+            streamFallbackFailed(streamError)
             return
         }
         Task {
@@ -1764,35 +1739,55 @@ final class PlayerService: ObservableObject {
                     return
                 }
                 guard generation == resolveGeneration else { return }
-                if retryNextUnblockSource(track, generation: generation, resumeAt: resumeAt) { return }
-                streamFallbackFailed()
+                retryNextSource(track, generation: generation, resumeAt: resumeAt, error: error)
             }
         }
     }
 
-    /// A third-party stream died mid-song: resolve again without the sources
-    /// already tried and resume where it stopped.
-    private func retryNextUnblockSource(_ track: Track, generation: Int, resumeAt: TimeInterval) -> Bool {
-        guard let failed = currentUnblockSourceID else { return false }
-        attemptedUnblockSources.insert(failed)
+    /// The stream cannot be recovered: resolve again without what already
+    /// failed, and resume where it stopped. When nothing is left the
+    /// resolution itself reports why.
+    private func retryNextSource(_ track: Track, generation: Int, resumeAt: TimeInterval, error: Error) {
+        let reason = PlaybackFailure.describe(error)
+        if let failed = currentUnblockSourceID {
+            attemptedUnblockSources.insert(failed)
+            streamFailures.append(.init(source: failed, reason: reason))
+        } else {
+            officialStreamError = error
+            if track.platformSong?.source == .qq { QQMusicAPI.shared.discardPlaybackAddresses() }
+        }
         currentUnblockSourceID = nil
         unblockSource = nil
+        let official = officialStreamError.map { PlaybackSourceResolver.Official(error: $0) }
         engine.stop(deck: activeDeck)
         trackResolution?.task.cancel()
         let resolution = Task {
             defer {
                 if trackResolution?.generation == generation { trackResolution = nil }
             }
-            await resolveAndLoad(track, generation: generation, resumeAt: resumeAt)
+            await resolveAndLoad(track, generation: generation, resumeAt: resumeAt, official: official)
         }
         trackResolution = (generation, resolution)
-        return true
     }
 
-    private func streamFallbackFailed() {
+    private func merged(_ failure: PlaybackFailure?) -> PlaybackFailure? {
+        guard var failure else { return nil }
+        for item in streamFailures where !failure.sources.contains(where: { $0.source == item.source }) {
+            failure.sources.append(item)
+        }
+        return failure
+    }
+
+    private func streamFallbackFailed(_ error: Error) {
         isBuffering = false
         consecutiveFailures += 1
-        ToastCenter.shared.show(String(localized: "播放失败，已跳过"))
+        let reason = PlaybackFailure.describe(error)
+        if let track = currentTrack {
+            ToastCenter.shared.show(PlaybackFailure(
+                platform: unblockSource ?? PlaybackSourceResolver.platformName(track), official: reason).message(for: track))
+        } else {
+            ToastCenter.shared.show(String(localized: "播放失败：\(reason)"))
+        }
         if consecutiveFailures < 5 {
             advanceToNext(userInitiated: false)
         } else {
@@ -2976,6 +2971,8 @@ final class PlayerService: ObservableObject {
         // A handed-over track plays from a complete local file.
         currentUnblockSourceID = nil
         attemptedUnblockSources = []
+        streamFailures = []
+        officialStreamError = nil
         isTrial = false
         isPlaying = true
         progress = engine.position(of: deck)

@@ -11,6 +11,10 @@ private final class QQPlaybackFixture: URLProtocol, @unchecked Sendable {
         var playable: Set<String>
         /// Levels whose vkey link is handed out but every CDN refuses (QQ's fake links).
         var missingOnCDN: Set<String> = []
+        /// Overrides the node list and what vkey says when it gives no link.
+        var sips: [String]?
+        var refusal = 0
+        var rpcCode = 0
     }
 
     private static let lock = NSLock()
@@ -66,7 +70,7 @@ private final class QQPlaybackFixture: URLProtocol, @unchecked Sendable {
         // A host that accepts the connection and never answers.
         if host.hasPrefix("hang") { return }
         let missing = Self.song(inFilename: name)?.missingOnCDN.contains(String(name.prefix(4))) == true
-        let ok = host.hasPrefix("good") && !missing
+        let ok = (host.hasPrefix("good") || host == "10.1.2.3" && url.scheme == "http") && !missing
         let response = HTTPURLResponse(url: url, statusCode: ok ? 206 : 404, httpVersion: nil,
                                        headerFields: ["Content-Type": ok ? "audio/flac" : "text/plain"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -110,11 +114,13 @@ private final class QQPlaybackFixture: URLProtocol, @unchecked Sendable {
         Self.record("vkey \(mid) \(br)")
         let song = Self.song(mid)
         let infos: [[String: Any]] = filenames.map { name in
-            ["filename": name, "purl": song?.playable.contains(br) == true ? "\(name)?vkey=1" : ""]
+            ["filename": name, "result": song?.refusal ?? 0,
+             "purl": song?.playable.contains(br) == true ? "\(name)?vkey=1" : ""]
         }
-        respond(["req_0": ["code": 0, "data": [
+        respond(["req_0": ["code": song?.rpcCode ?? 0, "data": [
+            "uin": "",
             "midurlinfo": infos,
-            "sip": ["http://hang.stream.qqmusic.qq.com/", "http://bad.stream.qqmusic.qq.com/", "http://good.stream.qqmusic.qq.com/"],
+            "sip": song?.sips ?? ["http://hang.stream.qqmusic.qq.com/", "http://bad.stream.qqmusic.qq.com/", "http://good.stream.qqmusic.qq.com/"],
         ]]])
     }
 
@@ -134,6 +140,39 @@ private func fixtureAPI() -> QQMusicAPI {
 }
 
 @Suite struct QQMusicPlaybackTests {
+    @Test func namedNodesUseHTTPSAndAddressNodesKeepHTTP() async throws {
+        let named = "SCHEMENAMED01", numeric = "SCHEMEADDR001"
+        QQPlaybackFixture.register(named, .init(sizes: [:], mediaMid: "M\(named)", playable: ["M500"],
+                                                sips: ["http://good.stream.qqmusic.qq.com/"]))
+        QQPlaybackFixture.register(numeric, .init(sizes: [:], mediaMid: "M\(numeric)", playable: ["M500"],
+                                                  sips: ["http://10.1.2.3/amobile.music.tc.qq.com/"]))
+        let first = try #require(try await fixtureAPI().songURLResult(songmid: named, mediaMid: "M\(named)", quality: .standard))
+        #expect(first.url.hasPrefix("https://good.stream.qqmusic.qq.com/"))
+        // The node's certificate does not cover its address: HTTPS would always fail.
+        let second = try #require(try await fixtureAPI().songURLResult(songmid: numeric, mediaMid: "M\(numeric)", quality: .standard))
+        #expect(second.url.hasPrefix("http://10.1.2.3/"))
+        let song = ProviderSong(id: 1, name: "歌", artists: "人", album: "", coverURL: nil, duration: 200, source: .qq)
+        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(song))
+        let track = try await MainActor.run { try PlatformMusicAPI.decode(Track.self, ["id": 1, "name": "歌", "platformSong": object]) }
+        // Playback opens exactly the address that was probed.
+        #expect(track.playbackURL(second.url)?.absoluteString == second.url)
+    }
+
+    @Test func refusalsCarryTheirReason() async throws {
+        func refusal(_ mid: String, _ song: QQPlaybackFixture.Song) async throws -> QQPlaybackError? {
+            QQPlaybackFixture.register(mid, song)
+            let answer = try await fixtureAPI().playback(songmid: mid, mediaMid: "M\(mid)", quality: .standard)
+            #expect(answer.result == nil)
+            return answer.refusal
+        }
+        #expect(try await refusal("REFUSEDNOPAY1", .init(sizes: [:], mediaMid: "MREFUSEDNOPAY1", playable: [], refusal: 104003)) == .needsLogin)
+        #expect(try await refusal("REFUSEDCODE01", .init(sizes: [:], mediaMid: "MREFUSEDCODE01", playable: [], refusal: 104013)) == .refused(104013))
+        #expect(try await refusal("REFUSEDFILE01", .init(sizes: [:], mediaMid: "MREFUSEDFILE01", playable: ["M500", "F000", "M800", "C400"],
+                                                        missingOnCDN: ["M500", "F000", "M800", "C400"])) == .fileMissing)
+        #expect(QQPlaybackError.from(code: 104003, loggedIn: true, loginIgnored: false) == .needsMembership)
+        #expect(QQPlaybackError.from(code: 104003, loggedIn: true, loginIgnored: true) == .loginUnrecognized)
+    }
+
     @Test func skipsLevelsTheDetailSaysAreMissingAndReusesTheResult() async throws {
         let mid = "SKIPHIRES0001"
         QQPlaybackFixture.register(mid, .init(sizes: ["size_hires": 0, "size_flac": 30_000_000, "size_320mp3": 8_000_000],

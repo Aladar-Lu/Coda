@@ -624,8 +624,7 @@ final class QueueOrderSelector {
         else { return .refused("songURL failed") }
         guard data.freeTrialInfo == nil else { return .refused("trial fragment") }
         guard let urlString = data.url,
-              let remote = URL(string: urlString.replacingOccurrences(
-                  of: "http://", with: "https://"))
+              let remote = track.remotePlaybackURL(urlString)
         else { return .refused("no url served") }
         let ext = remote.pathExtension.isEmpty ? "mp3" : remote.pathExtension.lowercased()
         let key = EngineAudioCache.Key(trackID: track.id, level: data.level ?? scoringLevel,

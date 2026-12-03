@@ -5,14 +5,65 @@ import UniformTypeIdentifiers
 /// Form (iOS dismisses presentations hosted on a Section when the List re-renders).
 @MainActor
 final class CustomSourcesPresentation: ObservableObject {
-    @Published var showsFileImporter = false
     @Published var showsLinkPrompt = false
     @Published var link = ""
     @Published var isImporting = false
     @Published var importError: String?
     @Published var pendingDeletion: CustomSource?
 
+    /// Every file stays pickable (`.item`): scripts arrive with any extension
+    /// or type the providing app gave them, and the store checks the content.
+    static let scriptContentTypes: [UTType] = [.item, .data, .javaScript, .plainText]
+
+    func importFiles(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls) where urls.count == 1:
+            importFile(urls[0])
+        case .success(let urls):
+            importFiles(urls)
+        case .failure(let error):
+            if (error as NSError).code != NSUserCancelledError { importError = error.localizedDescription }
+        }
+    }
+
+    private func importFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        guard !isImporting else {
+            ToastCenter.shared.show(String(localized: "正在导入音源，请稍候"))
+            return
+        }
+        let files: [(data: Data?, url: URL)] = urls.map { url in
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            return (try? Data(contentsOf: url), url)
+        }
+        isImporting = true
+        Task { @MainActor in
+            defer { isImporting = false }
+            var imported = 0
+            var failures: [String] = []
+            for file in files {
+                do {
+                    guard let data = file.data else { throw CocoaError(.fileReadUnknown) }
+                    _ = try await CustomSourceStore.shared.importScript(data, fileName: file.url.lastPathComponent)
+                    imported += 1
+                } catch {
+                    failures.append("\(file.url.lastPathComponent)：\(error.localizedDescription)")
+                }
+            }
+            if failures.isEmpty {
+                ToastCenter.shared.show(String(localized: "已导入 \(imported) 个音源"))
+            } else {
+                importError = String(localized: "已导入 \(imported) 个音源，\(failures.count) 个失败：") + "\n" + failures.joined(separator: "\n")
+            }
+        }
+    }
+
     func importFile(_ url: URL) {
+        guard !isImporting else {
+            ToastCenter.shared.show(String(localized: "正在导入音源，请稍候"))
+            return
+        }
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -55,7 +106,10 @@ final class CustomSourcesPresentation: ObservableObject {
     }
 
     private func run(_ operation: @escaping @MainActor () async throws -> CustomSource) {
-        guard !isImporting else { return }
+        guard !isImporting else {
+            ToastCenter.shared.show(String(localized: "正在导入音源，请稍候"))
+            return
+        }
         isImporting = true
         Task { @MainActor in
             defer { isImporting = false }
@@ -79,6 +133,7 @@ final class CustomSourcesPresentation: ObservableObject {
 struct CustomSourcesSection: View {
     @ObservedObject private var store = CustomSourceStore.shared
     @ObservedObject var presentation: CustomSourcesPresentation
+    @EnvironmentObject private var fileImporter: FilePicker
     @Environment(\.openURL) private var openURL
     #if os(iOS)
     /// The settings Form's edit mode (a @State binding in SettingsView): while
@@ -114,7 +169,19 @@ struct CustomSourcesSection: View {
                 offsets.map { store.sources[$0] }.forEach { store.remove($0.id) }
             }
 
-            Button { presentation.showsFileImporter = true } label: {
+            if store.hasEnabledSources {
+                Button { store.measureLatencies() } label: {
+                    actionLabel(store.isMeasuringLatency ? "正在检测延迟…" : "检测延迟", systemImage: "speedometer")
+                }
+                .modifier(AccountActionStyle())
+                .disabled(store.isMeasuringLatency)
+            }
+            Button {
+                fileImporter.present(CustomSourcesPresentation.scriptContentTypes, asCopy: true,
+                                     allowsMultipleSelection: true) { [presentation] in
+                    presentation.importFiles($0)
+                }
+            } label: {
                 actionLabel("从文件导入", systemImage: "doc.badge.plus")
             }
             .modifier(AccountActionStyle())
@@ -175,6 +242,7 @@ struct CustomSourcesSection: View {
                         HStack(spacing: 6) {
                             availabilityDot(source)
                             Text(source.name)
+                            latency(source)
                         }
                         if let detail = Self.detail(source) {
                             Text(detail)
@@ -209,6 +277,13 @@ struct CustomSourcesSection: View {
                 Task { await store.reload(source.id) }
             } label: {
                 Label("重新加载", systemImage: "arrow.clockwise")
+            }
+            if source.isEnabled {
+                Button {
+                    store.measureLatency(source.id)
+                } label: {
+                    Label("检测延迟", systemImage: "speedometer")
+                }
             }
             if let address = source.sourceURL {
                 Button {
@@ -301,6 +376,45 @@ struct CustomSourcesSection: View {
                          accessibilityLabel: String(localized: "音源状态：\(label)"))
     }
 
+    /// "320 ms" beside the name, colored by how long a song would take to start.
+    @ViewBuilder
+    private func latency(_ source: CustomSource) -> some View {
+        switch store.latencies[source.id] {
+        case .measuring:
+            ProgressView()
+                .controlSize(.mini)
+                .accessibilityLabel("正在检测延迟…")
+        case .measured(let milliseconds):
+            Text(verbatim: "\(milliseconds) ms")
+                .font(Theme.Typography.caption.monospacedDigit())
+                .foregroundStyle(Self.latencyColor(milliseconds))
+                .fixedSize()
+                .help("从请求播放地址到收到音频数据的时间")
+                .accessibilityLabel("延迟 \(milliseconds) 毫秒")
+        case .failed:
+            Text("检测失败")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.red)
+                .fixedSize()
+        case nil:
+            EmptyView()
+        }
+    }
+
+    static func latencyColor(_ milliseconds: Int) -> Color {
+        switch milliseconds {
+        case ..<1000: return .green
+        case ..<3000: return .orange
+        default: return .red
+        }
+    }
+
+    /// Why the latency check failed; shown only when the script itself loaded.
+    private func latencyFailure(_ source: CustomSource) -> String? {
+        if case .failed(let message) = store.latencies[source.id] { return message }
+        return nil
+    }
+
     @ViewBuilder
     private func status(_ source: CustomSource) -> some View {
         switch store.statuses[source.id] ?? .idle {
@@ -318,6 +432,12 @@ struct CustomSourcesSection: View {
                 Text(summary)
                     .font(Theme.Typography.caption)
                     .foregroundStyle(.secondary)
+            }
+            if let message = latencyFailure(source) {
+                Text(message)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
             }
         }
     }
@@ -355,15 +475,6 @@ struct CustomSourcesPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .fileImporter(isPresented: $presentation.showsFileImporter,
-                          allowedContentTypes: [.javaScript, .plainText, .text, .data]) { result in
-                switch result {
-                case .success(let url):
-                    presentation.importFile(url)
-                case .failure(let error):
-                    if (error as NSError).code != NSUserCancelledError { presentation.importError = error.localizedDescription }
-                }
-            }
             .alert("从链接导入", isPresented: $presentation.showsLinkPrompt) {
                 TextField("https://", text: $presentation.link)
                     #if os(iOS)

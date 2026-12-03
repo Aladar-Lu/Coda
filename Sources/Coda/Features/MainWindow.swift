@@ -894,6 +894,8 @@ struct ToastView: View {
     var body: some View {
         Text(toast.message)
             .font(.system(size: 12.5, weight: .medium))
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 16)
             .padding(.vertical, 9)
             .compatGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -916,6 +918,8 @@ struct ToastOverlay: ViewModifier {
                     ToastView(toast: toast)
                         .transition(.move(edge: .top).combined(with: .opacity))
                         .padding(.top, topPadding)
+                        .frame(maxWidth: 460)
+                        .padding(.horizontal, 16)
                 }
             }
             .allowsHitTesting(false)

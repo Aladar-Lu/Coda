@@ -160,3 +160,17 @@ final class QQSlowHostMemory: @unchecked Sendable {
         return kept.isEmpty ? bases : kept
     }
 }
+
+/// 播放被拒时对登录状态的判断，同一凭证 5 分钟内只向 QQ 确认一次。
+actor QQLoginValidityMemory {
+    private var entry: (credential: QQMusicCollectionCredential, validity: MusicAccountValidity, expiry: Date)?
+
+    func value(for credential: QQMusicCollectionCredential?,
+               check: @Sendable (QQMusicCollectionCredential?) async -> MusicAccountValidity) async -> MusicAccountValidity {
+        guard let credential else { return .unknown }
+        if let entry, entry.credential == credential, entry.expiry > Date() { return entry.validity }
+        let validity = await check(credential)
+        if validity != .unknown { entry = (credential, validity, Date().addingTimeInterval(5 * 60)) }
+        return validity
+    }
+}

@@ -779,6 +779,7 @@ enum NeteaseAPI {
         let selectedRank = ranks.firstIndex(of: quality) ?? 0
         let candidates = alwaysHighest ? basic : [quality] + basic.filter { (ranks.firstIndex(of: $0) ?? 0) < selectedRank }
         var best: SongURLData?
+        var refused: SongURLData?
         var bestRank = -1
         var lastError: Error?
         for candidate in candidates {
@@ -793,6 +794,8 @@ enum NeteaseAPI {
                 let result = results.first { $0.id == id }
                 let actual = result?.resolvedAudioQuality
                 playbackLog.debug("id=\(id, privacy: .public) requested=\(candidate.rawValue, privacy: .public) returned=\(actual?.rawValue ?? "unknown", privacy: .public) code=\(result?.code ?? 0, privacy: .public) trial=\(result?.freeTrialInfo != nil, privacy: .public)")
+                // No address: kept only so playback can say why.
+                if let result, result.url?.isEmpty != false { refused = refused ?? result }
                 guard let result, result.code == nil || result.code == 200,
                       let address = result.url, let url = URL(string: address),
                       let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
@@ -812,6 +815,7 @@ enum NeteaseAPI {
         try context.check(ticket)
         guard client.authenticationFingerprint == authentication else { throw CancellationError() }
         if let best { return best }
+        if let refused { return refused }
         if let lastError { throw lastError }
         return nil
     }

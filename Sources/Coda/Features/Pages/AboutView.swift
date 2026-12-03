@@ -31,6 +31,9 @@ struct AboutSections<LicensesRoute: Hashable>: View {
                 AboutLinkRow(title: "GitHub 仓库", systemImage: "chevron.left.forwardslash.chevron.right",
                              detail: info.repository, url: url)
             }
+            if let url = info.communityURL {
+                AboutLinkRow(title: "交流群", systemImage: "bubble.left.and.bubble.right", detail: "Telegram", url: url)
+            }
             if let url = info.issuesURL {
                 AboutLinkRow(title: "问题反馈", systemImage: "exclamationmark.bubble", detail: nil, url: url)
             }

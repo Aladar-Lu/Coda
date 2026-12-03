@@ -13,14 +13,25 @@ enum UnblockResolver {
         case prefetch
     }
 
+    /// Why one source could not serve the song.
+    struct Failure: Sendable, Equatable {
+        let source: AudioSourceID
+        let reason: String
+    }
+
     struct Resolution {
         let source: ResolvedAudioSource?
         /// Sources that were tried and failed, plus the one returned.
         let attemptedSources: Set<AudioSourceID>
+        /// One entry per source that failed, in the order they are preferred.
+        var failures: [Failure] = []
     }
 
-    static let sourceTimeout: TimeInterval = 8
-    static let totalTimeout: TimeInterval = 15
+    static let sourceTimeout: TimeInterval = 10
+    /// Imported scripts load, search and call their own servers in turn.
+    static let importedTimeout: TimeInterval = 25
+    /// How long a preferred source may keep a ready, less preferred one waiting.
+    static let preferenceWindow: TimeInterval = 12
     /// Qishui runs after the others and needs time to fetch and decrypt.
     static let qishuiTimeout: TimeInterval = 20
 
@@ -38,26 +49,36 @@ enum UnblockResolver {
     ) async -> Resolution {
         let query = UnblockQuery(track: track)
         let origin = AudioSourceID(platform: query.origin)
-        let usable = parallelSources.filter { $0.id != origin && !excluded.contains($0.id) }
+        var usable: [any UnblockSource] = []
+        for source in parallelSources where source.id != origin && !excluded.contains(source.id) {
+            if await source.isAvailable() { usable.append(source) }
+        }
         let ordered = await order(usable)
 
         var attempted = Set<AudioSourceID>()
+        var failures: [Failure] = []
         if !ordered.isEmpty {
             let (winner, failed) = await race(ordered, query: query, quality: quality)
-            attempted.formUnion(failed)
+            failures = failed
+            attempted.formUnion(failed.map(\.source))
             if let winner {
                 attempted.insert(winner.id)
-                return Resolution(source: winner, attemptedSources: attempted)
+                return Resolution(source: winner, attemptedSources: attempted, failures: failures)
             }
         }
 
         guard purpose == .playback, lastSource.id != origin, !excluded.contains(lastSource.id),
               !Task.isCancelled, await lastSource.isAvailable()
-        else { return Resolution(source: nil, attemptedSources: attempted) }
+        else { return Resolution(source: nil, attemptedSources: attempted, failures: failures) }
         attempted.insert(lastSource.id)
-        let stream = await attempt(lastSource, query: query, quality: quality, timeout: qishuiTimeout)
-        return Resolution(source: stream.map { ResolvedAudioSource(id: lastSource.id, url: $0.url, quality: $0.quality, bitrate: $0.bitrate, title: $0.title) },
-                          attemptedSources: attempted)
+        switch await attempt(lastSource, query: query, quality: quality, timeout: qishuiTimeout) {
+        case .found(let stream):
+            return Resolution(source: ResolvedAudioSource(id: lastSource.id, stream: stream),
+                              attemptedSources: attempted, failures: failures)
+        case .failed(let reason):
+            failures.append(.init(source: lastSource.id, reason: reason))
+            return Resolution(source: nil, attemptedSources: attempted, failures: failures)
+        }
     }
 
     /// The tiers the source serving a gray track offers, for the quality menu.
@@ -79,88 +100,170 @@ enum UnblockResolver {
         return sources.filter { $0.id.isImported } + signedIn + anonymous
     }
 
-    private enum State { case pending, failed, found(UnblockStream) }
-    private enum Event { case finished(Int, UnblockStream?), deadline }
+    private enum Outcome: Sendable { case found(UnblockStream), failed(String) }
+    private enum Event: Sendable { case finished(Int, Outcome), preferenceWindowEnded }
 
-    private static func race(
+    static func race(
         _ sources: [any UnblockSource],
         query: UnblockQuery,
-        quality: AudioQuality
-    ) async -> (ResolvedAudioSource?, Set<AudioSourceID>) {
+        quality: AudioQuality,
+        preferenceWindow: TimeInterval = UnblockResolver.preferenceWindow
+    ) async -> (ResolvedAudioSource?, [Failure]) {
         await withTaskGroup(of: Event.self) { group in
             for (index, source) in sources.enumerated() {
+                let timeout = source.id.isImported ? importedTimeout : sourceTimeout
                 group.addTask {
-                    .finished(index, await attempt(source, query: query, quality: quality, timeout: sourceTimeout))
+                    .finished(index, await attempt(source, query: query, quality: quality, timeout: timeout))
                 }
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(totalTimeout * 1_000_000_000))
-                return .deadline
+                try? await Task.sleep(nanoseconds: UInt64(preferenceWindow * 1_000_000_000))
+                return .preferenceWindowEnded
             }
             defer { group.cancelAll() }
 
-            var states = Array(repeating: State.pending, count: sources.count)
-            var failed = Set<AudioSourceID>()
-            for await event in group {
-                guard case .finished(let index, let stream) = event else { break }
-                if let stream { states[index] = .found(stream) } else {
-                    states[index] = .failed
-                    failed.insert(sources[index].id)
+            var outcomes: [Outcome?] = Array(repeating: nil, count: sources.count)
+            var takesAny = false
+            func failures() -> [Failure] {
+                outcomes.enumerated().compactMap { index, outcome in
+                    guard case .failed(let reason)? = outcome else { return nil }
+                    return Failure(source: sources[index].id, reason: reason)
                 }
-                // The first source in order decides once everything before it failed.
-                for (position, state) in states.enumerated() {
-                    if case .found(let stream) = state {
-                        return (ResolvedAudioSource(id: sources[position].id, url: stream.url,
-                                                    quality: stream.quality, bitrate: stream.bitrate,
-                                                    title: stream.title), failed)
-                    }
-                    if case .pending = state { break }
-                }
-                if !states.contains(where: { if case .pending = $0 { return true }; return false }) { break }
             }
-            return (nil, failed)
+            for await event in group {
+                switch event {
+                case .finished(let index, let outcome): outcomes[index] = outcome
+                case .preferenceWindowEnded: takesAny = true
+                }
+                // The first source in order wins once everything before it
+                // failed, or has had its window.
+                for (index, outcome) in outcomes.enumerated() {
+                    if case .found(let stream)? = outcome {
+                        return (ResolvedAudioSource(id: sources[index].id, stream: stream), failures())
+                    }
+                    if outcome == nil, !takesAny { break }
+                }
+                if !outcomes.contains(where: { $0 == nil }) { break }
+            }
+            return (nil, failures())
         }
     }
 
-    /// One source's answer; failures are logged and read as "no stream".
+    /// One source's answer, with the reason when it has no stream.
     private static func attempt(
         _ source: any UnblockSource,
         query: UnblockQuery,
         quality: AudioQuality,
         timeout: TimeInterval
-    ) async -> UnblockStream? {
-        if await UnblockFailureMemory.shared.remembersMiss(source.id, query) { return nil }
+    ) async -> Outcome {
+        // Imported scripts can be edited, replaced or recover at any time.
+        let remembers = !source.id.isImported
+        if remembers, let reason = await UnblockFailureMemory.shared.reason(source.id, query) { return .failed(reason) }
         do {
             let stream = try await withTimeout(timeout) { try await source.resolve(query, quality: quality) }
-            if stream == nil, !Task.isCancelled {
-                await UnblockFailureMemory.shared.rememberMiss(source.id, query)
-            }
-            return stream
+            guard let stream else { throw UnblockMiss.noMatch }
+            return .found(stream)
         } catch {
+            let reason = PlaybackFailure.describe(error)
             if !Task.isCancelled {
-                log.error("source=\(source.id.rawValue, privacy: .public) operation=resolve error=\(error.localizedDescription, privacy: .public)")
+                if remembers, let miss = error as? UnblockMiss {
+                    await UnblockFailureMemory.shared.remember(miss, source: source.id, query)
+                }
+                log.error("source=\(source.id.rawValue, privacy: .public) operation=resolve error=\(reason, privacy: .public)")
             }
-            return nil
+            return .failed(reason)
         }
     }
 
-    private struct TimeoutError: LocalizedError {
-        var errorDescription: String? { "Audio-source lookup timed out" }
+    struct TimeoutError: LocalizedError {
+        var errorDescription: String? { String(localized: "查找超时") }
     }
 
-    private static func withTimeout<T>(
+    /// Returns at the deadline even when the operation ignores cancellation,
+    /// e.g. while it waits for a shared script load or search.
+    static func withTimeout<T: Sendable>(
         _ seconds: TimeInterval,
-        _ operation: @escaping @Sendable () async throws -> T?
-    ) async throws -> T? {
-        try await withThrowingTaskGroup(of: T?.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                throw TimeoutError()
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let gate = TimeoutGate<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                gate.start(continuation)
+                let work = Task {
+                    do { gate.finish(.success(try await operation())) }
+                    catch { gate.finish(.failure(error)) }
+                }
+                let timer = Task {
+                    try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    gate.finish(.failure(TimeoutError()))
+                }
+                gate.own([work], timer)
             }
-            defer { group.cancelAll() }
-            guard let result = try await group.next() else { return nil }
-            return result
+        } onCancel: {
+            gate.finish(.failure(CancellationError()))
+        }
+    }
+
+    private final class TimeoutGate<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+        private var result: Result<T, Error>?
+        private var work: [Task<Void, Never>] = []
+        private var timer: Task<Void, Error>?
+
+        func start(_ continuation: CheckedContinuation<T, Error>) {
+            lock.lock()
+            // Cancelled before it began.
+            if let result { lock.unlock(); continuation.resume(with: result); return }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func own(_ work: [Task<Void, Never>], _ timer: Task<Void, Error>) {
+            lock.lock()
+            self.work = work
+            self.timer = timer
+            let done = result != nil
+            lock.unlock()
+            if done { work.forEach { $0.cancel() }; timer.cancel() }
+        }
+
+        func finish(_ value: Result<T, Error>) {
+            lock.lock()
+            guard result == nil else { lock.unlock(); return }
+            result = value
+            let waiting = continuation
+            continuation = nil
+            let tasks = work
+            let timer = timer
+            lock.unlock()
+            tasks.forEach { $0.cancel() }
+            timer?.cancel()
+            waiting?.resume(with: value)
+        }
+    }
+}
+
+/// A source's definite answer that it cannot serve the song.
+enum UnblockMiss: LocalizedError, Equatable {
+    /// The platform has no copy of the same recording.
+    case noMatch
+    /// It has the recording but gave no full stream.
+    case noStream(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noMatch: return String(localized: "没有找到同一首歌")
+        case .noStream(let reason): return reason
+        }
+    }
+
+    /// Whether the platform has the song rarely changes; whether the account
+    /// may play it can change at any moment.
+    var lifetime: TimeInterval {
+        switch self {
+        case .noMatch: return 10 * 60
+        case .noStream: return 60
         }
     }
 }
@@ -169,27 +272,26 @@ enum UnblockResolver {
 /// back and forth does not search every platform again.
 actor UnblockFailureMemory {
     static let shared = UnblockFailureMemory()
-    static let lifetime: TimeInterval = 10 * 60
 
     private struct Key: Hashable {
         let source: AudioSourceID
         let query: UnblockQuery
     }
 
-    private var misses: [Key: Date] = [:]
+    private var misses: [Key: (reason: String, expiry: Date)] = [:]
 
-    func remembersMiss(_ source: AudioSourceID, _ query: UnblockQuery) -> Bool {
+    func reason(_ source: AudioSourceID, _ query: UnblockQuery) -> String? {
         let key = Key(source: source, query: query)
-        guard let expiry = misses[key] else { return false }
-        if expiry > Date() { return true }
+        guard let miss = misses[key] else { return nil }
+        if miss.expiry > Date() { return miss.reason }
         misses[key] = nil
-        return false
+        return nil
     }
 
-    func rememberMiss(_ source: AudioSourceID, _ query: UnblockQuery) {
+    func remember(_ miss: UnblockMiss, source: AudioSourceID, _ query: UnblockQuery) {
         let now = Date()
-        if misses.count > 500 { misses = misses.filter { $0.value > now } }
-        misses[Key(source: source, query: query)] = now.addingTimeInterval(Self.lifetime)
+        if misses.count > 500 { misses = misses.filter { $0.value.expiry > now } }
+        misses[Key(source: source, query: query)] = (PlaybackFailure.describe(miss), now.addingTimeInterval(miss.lifetime))
     }
 
     func removeAll() {

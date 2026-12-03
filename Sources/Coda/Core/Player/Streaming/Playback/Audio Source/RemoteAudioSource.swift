@@ -57,6 +57,14 @@ public class RemoteAudioSource: AudioStreamSource {
     let netStatusService: NetStatusProvider
     var waitingForNetwork = false
     let retrierTimeout: Retrier
+    /// Failures since the last audio byte. An address that never answers, or
+    /// keeps dropping, must end in an error: the player only moves on to
+    /// another source once it hears one.
+    private var consecutiveFailures = 0
+    private static let maximumFailures = 4
+    /// Before any audio arrived there is nothing to keep playing while waiting.
+    private static let maximumOpeningFailures = 2
+    private static let openingTimeout: TimeInterval = 12
 
     init(networking: NetworkingClient,
          metadataStreamSource: MetadataStreamSource,
@@ -224,13 +232,31 @@ public class RemoteAudioSource: AudioStreamSource {
     private func initialRequest(completion: @escaping () -> Void) {
         let urlRequest = fetchUrlForPartialContent(with: url)
         let task: NetworkDataStream = networkingClient.stream(request: urlRequest)
-        task.responseStream { [weak self] event in
+        // Owned like the main stream, so close() also stops a pending probe.
+        streamRequest = task
+        task.responseStream { [weak self, weak task] event in
+            guard let self else { return }
             switch event {
             case let .response(urlResponse):
-                self?.parseResponseHeader(response: urlResponse)
-                task.cancel()
+                if let task {
+                    task.cancel()
+                    self.networkingClient.remove(task: task)
+                }
+                self.streamRequest = nil
+                // A server that refuses the range probe may still serve the file.
+                if let status = urlResponse?.statusCode, [405, 416, 501].contains(status) {
+                    self.doPerfomOpen(seek: 0)
+                    return
+                }
+                self.parseResponseHeader(response: urlResponse)
+                if let status = urlResponse?.statusCode, status >= 300 { return }
                 completion()
-            default:
+            case let .stream(.failure(error)):
+                self.handleFailedStreamEvent(error: error)
+            case let .complete(event):
+                // Ended before any response: treat it like a dropped connection.
+                self.handleFailedStreamEvent(error: event.error ?? URLError(.badServerResponse))
+            case .stream(.success):
                 break
             }
         }.resume()
@@ -284,6 +310,8 @@ public class RemoteAudioSource: AudioStreamSource {
             delegate?.errorOccurred(source: self, error: NetworkError.missingData)
             return
         }
+        if let status = response.response?.statusCode, status >= 300 { return }
+        if !audioData.isEmpty { consecutiveFailures = 0 }
         addStreamOperation { [weak self] in
             guard let self = self else { return }
             if self.shouldTryParsingIcycastHeaders {
@@ -305,13 +333,29 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private func handleFailedStreamEvent(error _: Error) {
+    private func handleFailedStreamEvent(error: Error) {
         if !netStatusService.isConnected {
             waitingForNetwork = true
             return
         }
         waitingForNetwork = false
+        consecutiveFailures += 1
+        let limit = position > 0 ? Self.maximumFailures : Self.maximumOpeningFailures
+        guard consecutiveFailures < limit, !Self.isPermanent(error) else {
+            delegate?.errorOccurred(source: self, error: error)
+            return
+        }
         retryOnError()
+    }
+
+    /// Certificate and address errors that the same URL will hit every time.
+    private static func isPermanent(_ error: Error) -> Bool {
+        let error = error as NSError
+        guard error.domain == NSURLErrorDomain else { return false }
+        return [NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate,
+                NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+                NSURLErrorServerCertificateNotYetValid, NSURLErrorBadURL, NSURLErrorUnsupportedURL,
+                NSURLErrorAppTransportSecurityRequiresSecureConnection].contains(error.code)
     }
 
     /// Processing audio data, extracting metadata if needed.
@@ -361,7 +405,7 @@ public class RemoteAudioSource: AudioStreamSource {
         } else if statusCode >= 300 {
             delegate?.errorOccurred(
                 source: self,
-                error: NetworkError.serverError
+                error: NetworkError.badStatus(statusCode)
             )
         }
     }
@@ -391,7 +435,7 @@ public class RemoteAudioSource: AudioStreamSource {
         var urlRequest = URLRequest(url: url)
         urlRequest.networkServiceType = .avStreaming
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
-        urlRequest.timeoutInterval = 60
+        urlRequest.timeoutInterval = Self.openingTimeout
         urlRequest.httpMethod = httpMethod
         urlRequest.httpBody = httpBody
 

@@ -46,7 +46,6 @@ struct NowPlayingView: View {
     @EnvironmentObject private var artworkStore: NowPlayingArtworkStore
     #endif
     #if os(iOS)
-    @Environment(\.nowPlayingBackgroundIsExternal) private var backgroundIsExternal
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
     @Environment(\.dismissNowPlayingThenAction) private var dismissNowPlayingThenAction
     #endif
@@ -89,11 +88,7 @@ struct NowPlayingView: View {
                 NowPlayingTouchShield()
                     .ignoresSafeArea()
                 #endif
-                #if os(iOS)
-                if !backgroundIsExternal { backdrop }
-                #else
                 backdrop
-                #endif
 
                 #if os(iOS)
                 if usesPortraitLayout(size: geo.size) {
@@ -1313,12 +1308,16 @@ struct LyricMainText: View {
 
     var body: some View {
         let words = line.words ?? []
-        let karaoke = isActive && verbatim && !words.isEmpty
-        // The same static typesetting owns row geometry in both modes. Per-
-        // frame karaoke drawing is an overlay and cannot resize the scroll rows.
+        let wordTimed = verbatim && !words.isEmpty
+        let karaoke = isActive && wordTimed
+        // The same static Core Text typesetting owns row geometry in both
+        // modes: SwiftUI's Text may wrap elsewhere, so the line would rewrap
+        // when it activates. The resting ink also keeps one color; brightening
+        // it while it fades out would flash the unsung words.
         LyricText(
             line: line, size: size, weight: weight,
-            color: .white.opacity(isActive ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity))
+            color: .white.opacity(isActive && !wordTimed ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity)),
+            coreTextLayout: wordTimed
         )
         .opacity(karaoke ? 0 : 1)
         .overlay(alignment: .topLeading) {
@@ -1380,10 +1379,10 @@ private struct ActiveKaraokeLyricText: View {
         // playback tick or re-lays out LazyVStack during a karaoke wipe.
         KaraokeLyricLine(
             line: line, words: words, size: size, weight: weight,
+            revision: cursor.seekRevision,
             playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation
         )
         .padding(-8) // Native drawing reserves room for glow and lifted ascenders.
-        .id(cursor.seekRevision)
     }
 }
 

@@ -63,6 +63,94 @@ struct CustomSourceTests {
         }
     }
 
+    @Test func stepsDownThroughTheDeclaredTiers() {
+        #expect(CustomUnblockSource.tokens(for: .hires, declared: ["128k", "320k", "flac"]) == ["flac", "320k", "128k"])
+        #expect(CustomUnblockSource.tokens(for: .standard, declared: ["flac"]) == ["flac"])
+        #expect(CustomUnblockSource.tokens(for: .exhigh, declared: []) == ["320k", "128k"])
+        #expect(CustomUnblockSource.platforms(for: .bodian, declared: ["kw": [], "wy": []]) == ["kw", "wy"])
+    }
+
+    @Test func acceptsAddressesWithUnescapedText() {
+        #expect(LXScriptRuntime.url("https://a.example/周杰伦 晴天.mp3?k=%E6%99%B4")?.absoluteString
+                == "https://a.example/%E5%91%A8%E6%9D%B0%E4%BC%A6%20%E6%99%B4%E5%A4%A9.mp3?k=%E6%99%B4")
+    }
+
+    /// Two songs asking at once (playback and prefetch) share one load, and
+    /// both must get the runtime.
+    @Test @MainActor func concurrentFirstUsesShareOneLoad() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("custom-sources-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = try await CustomSourceStore(fileURL: file).importScript(Data(Self.script.utf8), fileName: "fixture.js")
+        let store = CustomSourceStore(fileURL: file)
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for _ in 0..<8 { group.addTask { try await store.runtime(for: source.id).1.count } }
+            for try await count in group { #expect(count == 2) }
+        }
+    }
+
+    @Test @MainActor func aFailingScriptExplainsItself() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("custom-sources-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let script = """
+        /** @name 失效音源 */
+        const { EVENT_NAMES, on, send } = globalThis.lx
+        on(EVENT_NAMES.request, () => Promise.reject(new Error('卡密已过期')))
+        send(EVENT_NAMES.inited, { sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] } } })
+        """
+        let store = CustomSourceStore(fileURL: file)
+        try await store.importScript(Data(script.utf8), fileName: "x.js")
+        let query = UnblockQuery(origin: .netease, title: "歌", artists: ["人"], album: "", durationMS: 1000, neteaseID: 1)
+        do {
+            _ = try await CustomUnblockSource().resolve(query, quality: .exhigh, store: store)
+            Issue.record("expected a failure")
+        } catch {
+            #expect(error.localizedDescription.contains("卡密已过期"))
+        }
+    }
+
+    @Test @MainActor func latencyCheckReportsWhyItFailed() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("custom-sources-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let script = """
+        /** @name 失效音源 */
+        const { EVENT_NAMES, on, send } = globalThis.lx
+        on(EVENT_NAMES.request, () => Promise.reject(new Error('卡密已过期')))
+        send(EVENT_NAMES.inited, { sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } })
+        """
+        let store = CustomSourceStore(fileURL: file)
+        let source = try await store.importScript(Data(script.utf8), fileName: "x.js")
+        let check = store.measureLatency(source.id)
+        #expect(store.isMeasuringLatency)
+        await check?.value
+        guard case .failed(let message) = store.latencies[source.id] else {
+            Issue.record("expected a failure")
+            return
+        }
+        #expect(message.contains("卡密已过期"))
+        store.setEnabled(source.id, false)
+        #expect(store.latencies[source.id] == nil)
+        #expect(store.measureLatency(source.id) == nil)
+    }
+
+    /// Turning a script off mid-check must not leave a stale result behind.
+    @Test @MainActor func unloadingDropsARunningLatencyCheck() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("custom-sources-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let script = """
+        /** @name 无响应音源 */
+        const { EVENT_NAMES, on, send } = globalThis.lx
+        on(EVENT_NAMES.request, () => new Promise(() => {}))
+        send(EVENT_NAMES.inited, { sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } })
+        """
+        let store = CustomSourceStore(fileURL: file)
+        let source = try await store.importScript(Data(script.utf8), fileName: "x.js")
+        let check = store.measureLatency(source.id)
+        store.setEnabled(source.id, false)
+        await check?.value
+        #expect(store.latencies[source.id] == nil)
+        #expect(!store.isMeasuringLatency)
+    }
+
     @Test func picksTheClosestDeclaredTier() {
         let declared = ["128k", "320k", "flac"]
         #expect(CustomUnblockSource.token(for: .standard, declared: declared) == "128k")

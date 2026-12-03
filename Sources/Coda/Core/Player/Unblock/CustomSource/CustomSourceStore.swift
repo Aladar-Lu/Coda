@@ -37,6 +37,12 @@ final class CustomSourceStore: ObservableObject {
         case failed(String)
     }
 
+    enum Latency: Equatable {
+        case measuring
+        case measured(milliseconds: Int)
+        case failed(String)
+    }
+
     enum ImportError: LocalizedError {
         case empty, tooLarge, notScript, invalidURL, download(Int)
 
@@ -58,8 +64,13 @@ final class CustomSourceStore: ObservableObject {
     @Published private(set) var statuses: [String: Status] = [:]
     @Published private(set) var updateNotices: [String: LXScriptRuntime.UpdateNotice] = [:]
 
+    /// Last latency check of each loaded script; not stored.
+    @Published private(set) var latencies: [String: Latency] = [:]
+
+    private var measurements: [String: Task<Void, Never>] = [:]
     private var runtimes: [String: LXScriptRuntime] = [:]
-    private var loading: [String: Task<LXScriptRuntime.Capabilities, Error>] = [:]
+    /// Finishes only once the runtime is registered, so every waiter can use it.
+    private var loading: [String: (token: UUID, task: Task<LXScriptRuntime.Capabilities, Error>)] = [:]
     private let fileURL: URL
 
     init(fileURL: URL = CodaDirectories.applicationSupport("CustomSources").appendingPathComponent("sources.json")) {
@@ -239,6 +250,38 @@ final class CustomSourceStore: ObservableObject {
         }
     }
 
+    // MARK: - Latency
+
+    var isMeasuringLatency: Bool { latencies.values.contains(.measuring) }
+
+    /// Measures every enabled script. Only runs when the user asks: each check
+    /// is a real request, which some services count against a quota.
+    func measureLatencies() {
+        for source in enabledSources { measureLatency(source.id) }
+    }
+
+    @discardableResult
+    func measureLatency(_ id: String) -> Task<Void, Never>? {
+        if let running = measurements[id] { return running }
+        guard sources.contains(where: { $0.id == id && $0.isEnabled }) else { return nil }
+        latencies[id] = .measuring
+        let task = Task {
+            let result: Latency
+            do {
+                let (runtime, capabilities) = try await runtime(for: id)
+                result = .measured(milliseconds: try await CustomUnblockSource.measureLatency(runtime: runtime, capabilities: capabilities))
+            } catch {
+                result = .failed(PlaybackFailure.describe(error))
+            }
+            // Cancelled when the script was unloaded, so the result is stale.
+            guard !Task.isCancelled else { return }
+            measurements[id] = nil
+            latencies[id] = result
+        }
+        measurements[id] = task
+        return task
+    }
+
     // MARK: - Runtimes
 
     /// The loaded runtime and its declared platforms, loading the script on first use.
@@ -250,7 +293,7 @@ final class CustomSourceStore: ObservableObject {
 
     @discardableResult
     private func capabilities(of id: String) async throws -> LXScriptRuntime.Capabilities {
-        if let task = loading[id] { return try await task.value }
+        if let pending = loading[id] { return try await pending.task.value }
         guard let source = sources.first(where: { $0.id == id }) else { throw LXScriptRuntime.RuntimeError.notLoaded }
         if runtimes[id] != nil { return source.capabilities ?? [:] }
 
@@ -259,16 +302,19 @@ final class CustomSourceStore: ObservableObject {
             Task { @MainActor in self?.updateNotices[id] = notice }
         }
         statuses[id] = .loading
-        let task = Task { try await runtime.load(script: source.script, info: source.info) }
-        loading[id] = task
-        defer { loading[id] = nil }
+        let token = UUID()
+        let task = Task { try await self.load(source, into: runtime, token: token) }
+        loading[id] = (token, task)
+        return try await task.value
+    }
+
+    private func load(_ source: CustomSource, into runtime: LXScriptRuntime, token: UUID) async throws -> LXScriptRuntime.Capabilities {
+        let id = source.id
         do {
-            let capabilities = try await task.value
-            // A newer import or removal replaced this load while it ran.
-            guard sources.first(where: { $0.id == id })?.script == source.script else {
-                runtime.close()
-                throw LXScriptRuntime.RuntimeError.notLoaded
-            }
+            let capabilities = try await runtime.load(script: source.script, info: source.info)
+            // A newer import, reload or removal replaced this load while it ran.
+            guard loading[id]?.token == token else { throw LXScriptRuntime.RuntimeError.notLoaded }
+            loading[id] = nil
             runtimes[id] = runtime
             statuses[id] = capabilities.isEmpty ? .failed(String(localized: "脚本没有声明可用的平台")) : .ready
             if let index = sources.firstIndex(where: { $0.id == id }), sources[index].capabilities != capabilities {
@@ -278,7 +324,8 @@ final class CustomSourceStore: ObservableObject {
             return capabilities
         } catch {
             runtime.close()
-            if sources.contains(where: { $0.id == id }) {
+            if loading[id]?.token == token {
+                loading[id] = nil
                 statuses[id] = .failed(error.localizedDescription)
             }
             Self.log.error("load script=\(source.name, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
@@ -287,7 +334,9 @@ final class CustomSourceStore: ObservableObject {
     }
 
     private func unload(_ id: String) {
-        loading[id]?.cancel()
+        measurements.removeValue(forKey: id)?.cancel()
+        latencies[id] = nil
+        loading[id]?.task.cancel()
         loading[id] = nil
         runtimes.removeValue(forKey: id)?.close()
         statuses[id] = .idle

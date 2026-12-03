@@ -9,7 +9,37 @@ struct KaraokeGlyphRenderer {
         let image: CGImage
         let rect: CGRect
         let timings: [LyricTimingTextAttribute]
+        /// Outside this span the glyph is wholly unsung or wholly settled.
+        let begin: TimeInterval
+        let finish: TimeInterval
+
+        init(image: CGImage, rect: CGRect, timings: [LyricTimingTextAttribute]) {
+            self.image = image
+            self.rect = rect
+            self.timings = timings
+            begin = timings.map { min($0.startTime, $0.syllableStartTime, $0.wordStartTime) }.min() ?? 0
+            finish = timings.map { timing in
+                let span = max(timing.wordEndTime - timing.wordStartTime,
+                               timing.syllableEndTime - timing.syllableStartTime, 0)
+                return max(timing.endTime, timing.syllableEndTime, timing.wordEndTime) + span * 0.55 + 1
+            }.max() ?? 0
+        }
+
+        func phase(at time: TimeInterval, reduced: Bool) -> KaraokeGlyphVisualState.State {
+            if timings.isEmpty { return .init(reveal: 1, lift: 0, emphasis: 0, glow: 0) }
+            if time < begin { return .init(reveal: 0, lift: 0, emphasis: 0, glow: 0) }
+            if time > finish { return .init(reveal: 1, lift: reduced ? 0 : 1, emphasis: 0, glow: 0) }
+            let states = timings.map { KaraokeGlyphVisualState.state(timing: $0, at: time) }
+            return .init(
+                reveal: states.map(\.reveal).reduce(0, +) / Double(states.count),
+                lift: reduced ? 0 : (states.map(\.lift).max() ?? 0),
+                emphasis: reduced ? 0 : (states.map(\.emphasis).max() ?? 0),
+                glow: reduced ? 0 : (states.map(\.glow).max() ?? 0)
+            )
+        }
     }
+    private var lastPhases: [SIMD4<Int16>] = []
+    private var cachedScale: CGFloat = 0
     private var tiles: [Tile] = []
     private var cachedBounds: CGRect = .null
     private var attributed: NSAttributedString?
@@ -48,57 +78,89 @@ struct KaraokeGlyphRenderer {
         }
     }
 
-    mutating func draw(in bounds: CGRect, context: CGContext, at time: TimeInterval) {
+    /// Union of the glyphs whose visible state moved since the last call. Only
+    /// these need repainting; nil when the frame would be identical.
+    mutating func invalidatedRect(at time: TimeInterval) -> CGRect? {
+        let reduced = Platform.isReduceMotionEnabled
+        let phases = tiles.map { tile in
+            let state = tile.phase(at: time, reduced: reduced)
+            return SIMD4<Int16>([state.reveal, state.lift, state.emphasis, state.glow]
+                .map { Int16(($0 * 128).rounded()) })
+        }
+        guard lastPhases.count == phases.count else {
+            lastPhases = phases
+            return tiles.isEmpty ? nil : cachedBounds.insetBy(dx: -size, dy: -size)
+        }
+        var dirty = CGRect.null
+        for index in phases.indices where phases[index] != lastPhases[index] {
+            dirty = dirty.union(paintedRect(tiles[index]))
+        }
+        lastPhases = phases
+        return dirty.isNull ? nil : dirty.integral
+    }
+
+    /// Covers the glyph with its lift, swell and glow.
+    private func paintedRect(_ tile: Tile) -> CGRect {
+        tile.rect.insetBy(dx: -(size * 0.3 + tile.rect.width * 0.04 + 2),
+                          dy: -(size * 0.37 + tile.rect.height * 0.04 + 2))
+    }
+
+    mutating func draw(in bounds: CGRect, context: CGContext, at time: TimeInterval, scale tileScale: CGFloat = 2) {
         guard let attributed, bounds.width > 0, bounds.height > 0 else { return }
-        if cachedBounds != bounds {
+        if cachedBounds != bounds || cachedScale != tileScale {
             cachedBounds = bounds
-            tiles = makeTiles(attributed, bounds: bounds)
+            cachedScale = tileScale
+            lastPhases = []
+            tiles = makeTiles(attributed, bounds: bounds, scale: tileScale)
         }
         guard !tiles.isEmpty else {
             RubyAttributedString.draw(attributed, in: bounds, context: context)
             return
         }
         let reduced = Platform.isReduceMotionEnabled
-        for tile in tiles {
-            let states = tile.timings.map { KaraokeGlyphVisualState.state(timing: $0, at: time) }
-            let progress = states.isEmpty ? 1 : states.map(\.reveal).reduce(0, +) / Double(states.count)
-            let lift = reduced ? 0 : (states.map(\.lift).max() ?? 0)
-            let emphasis = reduced ? 0 : (states.map(\.emphasis).max() ?? 0)
-            let glow = reduced ? 0 : (states.map(\.glow).max() ?? 0)
+        let clip = context.boundingBoxOfClipPath
+        for tile in tiles where paintedRect(tile).intersects(clip) {
+            let state = tile.phase(at: time, reduced: reduced)
             context.saveGState()
-            let scale = 1 + CGFloat(emphasis) * 0.075
-            context.translateBy(x: tile.rect.midX, y: tile.rect.midY + CGFloat(lift) * size * 0.065)
+            let scale = 1 + CGFloat(state.emphasis) * 0.075
+            context.translateBy(x: tile.rect.midX, y: tile.rect.midY + CGFloat(state.lift) * size * 0.065)
             context.scaleBy(x: scale, y: scale)
             let rect = CGRect(x: -tile.rect.width / 2, y: -tile.rect.height / 2,
                               width: tile.rect.width, height: tile.rect.height)
             context.setAlpha(0.28)
             context.draw(tile.image, in: rect)
-            if progress > 0 {
+            if state.reveal > 0 {
                 context.setAlpha(1)
                 // Shadow is applied to the revealed layer, so unsung ink cannot glow.
-                context.setShadow(offset: .zero, blur: size * 0.24,
-                                  color: PlatformColor.white.withAlphaComponent(glow * 0.65).cgColor)
-                context.beginTransparencyLayer(auxiliaryInfo: nil)
-                context.draw(tile.image, in: rect)
-                if progress < 1 {
+                if state.glow > 0.004 {
+                    context.setShadow(offset: .zero, blur: size * 0.24,
+                                      color: PlatformColor.white.withAlphaComponent(state.glow * 0.65).cgColor)
+                }
+                if state.reveal >= 1 {
+                    context.draw(tile.image, in: rect)
+                } else {
+                    // Bounded: an open-ended layer covers the whole line per glyph.
+                    context.beginTransparencyLayer(in: rect, auxiliaryInfo: nil)
+                    context.draw(tile.image, in: rect)
                     context.setBlendMode(.destinationIn)
                     let feather = min(rect.width * 0.45, size * 0.22)
-                    let front = rect.minX - feather + (rect.width + 2 * feather) * progress
-                    let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(),
-                                              colors: [CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0)] as CFArray,
-                                              locations: [0, 1])!
-                    context.drawLinearGradient(gradient,
+                    let front = rect.minX - feather + (rect.width + 2 * feather) * state.reveal
+                    context.drawLinearGradient(Self.wipeGradient,
                         start: CGPoint(x: front - feather, y: 0), end: CGPoint(x: front + feather, y: 0),
                         options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+                    context.endTransparencyLayer()
                 }
-                context.endTransparencyLayer()
             }
             context.restoreGState()
         }
     }
 
-    private func makeTiles(_ string: NSAttributedString, bounds: CGRect) -> [Tile] {
-        let scale: CGFloat = 2
+    private static let wipeGradient = CGGradient(
+        colorsSpace: CGColorSpaceCreateDeviceGray(),
+        colors: [CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0)] as CFArray,
+        locations: [0, 1])!
+
+    private func makeTiles(_ string: NSAttributedString, bounds: CGRect, scale: CGFloat) -> [Tile] {
         let fitted = RubyAttributedString.fittedSize(string, width: bounds.width)
         let height = max(bounds.height, ceil(fitted.height))
         let width = bounds.width
@@ -134,7 +196,8 @@ struct KaraokeGlyphRenderer {
             let nsLine = NSRange(location: lineRange.location, length: lineRange.length)
             for range in ranges {
                 let intersection = NSIntersectionRange(range, nsLine)
-                guard intersection.length > 0 else { continue }
+                guard intersection.length > 0,
+                      !(string.string as NSString).substring(with: intersection).allSatisfy(\.isWhitespace) else { continue }
                 let first = CTLineGetOffsetForStringIndex(line, intersection.location, nil) + origin.x
                 let last = CTLineGetOffsetForStringIndex(line, NSMaxRange(intersection), nil) + origin.x
                 let left = max(0, floor(min(first, last) * scale))

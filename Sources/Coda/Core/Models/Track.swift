@@ -213,10 +213,11 @@ extension Track {
         return remotePlaybackURL(address)
     }
 
-    /// KuGou signs and serves some CDN URLs over HTTP; upgrading their scheme
-    /// can select a different TLS endpoint with an invalid certificate.
+    /// Only NetEase serves every audio host over both schemes. The other platforms
+    /// hand out (and probe) an exact address; upgrading its scheme can select a
+    /// different TLS endpoint with an invalid certificate.
     func remotePlaybackURL(_ address: String) -> URL? {
-        let value = platformSong?.source == .kugou ? address : address.replacingOccurrences(of: "http://", with: "https://")
+        let value = (platformSong?.source ?? .netease) != .netease ? address : address.replacingOccurrences(of: "http://", with: "https://")
         guard let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
         return url
     }

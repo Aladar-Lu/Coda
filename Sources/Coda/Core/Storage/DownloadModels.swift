@@ -147,8 +147,17 @@ actor DownloadCatalogStore {
 /// URLSession failures that mean the network is unusable right now, as
 /// opposed to a server that answered and refused.
 enum ConnectivityFailure {
+    /// The network error inside the streaming player's wrappers.
+    static func unwrapped(_ error: Error) -> Error {
+        #if os(iOS) || CODA_STREAMING_TESTS
+        if let player = error as? AudioPlayerError, case .networkError(.failure(let inner)) = player { return unwrapped(inner) }
+        if let network = error as? NetworkError, case .failure(let inner) = network { return unwrapped(inner) }
+        #endif
+        return error
+    }
+
     static func matches(_ error: Error) -> Bool {
-        var value = error as NSError
+        var value = Self.unwrapped(error) as NSError
         for _ in 0..<4 {
             if value.domain == NSURLErrorDomain,
                [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut,

@@ -107,6 +107,10 @@ final class SettingsManager: ObservableObject {
         static let audioCacheLimit = "settings.audioCacheLimit"
         static let outputDevice = "settings.outputDeviceUID"
         #endif
+        #if os(iOS)
+        static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
+        static let mixWithOtherApps = "settings.mixWithOtherApps"
+        #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let mainWindowAmbientBackground = "settings.showMainWindowAmbientBackground"
         static let mainWindowAmbientBackgroundIntensity = "settings.mainWindowAmbientBackgroundIntensity"
@@ -252,6 +256,19 @@ final class SettingsManager: ObservableObject {
     }
     #endif
 
+    #if os(iOS)
+    /// Keep the screen from auto-locking while the now-playing page is shown.
+    @Published var keepNowPlayingAwake: Bool {
+        didSet { UserDefaults.standard.set(keepNowPlayingAwake, forKey: Keys.keepNowPlayingAwake) }
+    }
+
+    /// Play alongside other apps' audio. The system does not treat a mixable
+    /// app as the Now Playing app, so the lock screen and CarPlay lose the song.
+    @Published var mixWithOtherApps: Bool {
+        didSet { UserDefaults.standard.set(mixWithOtherApps, forKey: Keys.mixWithOtherApps) }
+    }
+    #endif
+
     /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
     /// instead of the free-drag position (#48).
     @Published var desktopLyricsCentered: Bool {
@@ -315,6 +332,10 @@ final class SettingsManager: ObservableObject {
         audioCacheLimit = (defaults.object(forKey: Keys.audioCacheLimit) as? Int64)
             ?? Self.defaultAudioCacheLimit
         outputDeviceUID = defaults.string(forKey: Keys.outputDevice) ?? ""
+        #endif
+        #if os(iOS)
+        keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
+        mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         defaults.set(false, forKey: Keys.mainWindowAmbientBackground)
